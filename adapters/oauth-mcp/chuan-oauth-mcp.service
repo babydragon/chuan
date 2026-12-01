@@ -24,6 +24,10 @@ PrivateTmp=yes
 ReadWritePaths=/var/lib/chuan/oauth
 # 没有 bootstrap 过 OpenTunnel 时 .local 不存在；带 - 前缀才不会让单元起不来
 ReadWritePaths=-/var/lib/chuan/.local
+# 启用统一加密底座（`chuan secrets init-master`）后，可通过 drop-in
+# `/etc/systemd/system/chuan-oauth-mcp.service.d/master-key.conf` 注入同一把主密钥：
+#   [Service]
+#   LoadCredentialEncrypted=chuan_master:/etc/chuan/secrets/chuan_master.cred
 
 [Install]
 WantedBy=multi-user.target

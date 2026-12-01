@@ -14,13 +14,14 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
-use crate::grants::{ArgvGrant, Grants, GrantsCache};
+use crate::grants::{ArgvGrant, Grants, GrantsCache, NEVER_MOUNT, PROTECTED};
 
 /// 单次执行的输出上限（与工具侧一致，避免把整块日志灌进上下文）
 const OUTPUT_CAP: usize = 64 * 1024;
+const MAX_REQ_BYTES: usize = 64 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 300_000;
 
 #[derive(Debug, Clone)]
@@ -118,6 +119,81 @@ fn truncate(s: &mut String, truncated: &mut bool) {
     }
 }
 
+/// 通用安全校验（D22）：拒绝 NUL、`..`、指向强制遮蔽目录的参数，以及对 chuan 自身的 stop/disable/mask。
+pub fn validate_argv(argv: &[String]) -> Result<(), String> {
+    if argv.is_empty() {
+        return Err("argv 为空".into());
+    }
+    for a in argv {
+        if a.contains('\0') {
+            return Err("参数不允许包含 NUL".into());
+        }
+        if Path::new(a)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!("参数不允许包含 .. 路径分量：{a}"));
+        }
+        let candidate = a.split_once('=').map(|(_, v)| v).unwrap_or(a.as_str());
+        if candidate.starts_with('/') {
+            let norm = crate::grants::normalize(candidate)?;
+            let canon = std::fs::canonicalize(&norm).unwrap_or_else(|_| norm.clone());
+            for bad in PROTECTED.iter().chain(NEVER_MOUNT.iter()) {
+                let b = Path::new(bad);
+                if norm.starts_with(b) || canon.starts_with(b) {
+                    return Err(format!("参数指向受保护路径 {bad}：{a}"));
+                }
+            }
+        }
+    }
+    let bin = Path::new(&argv[0])
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if bin == "systemctl" {
+        let positional: Vec<&str> = argv[1..]
+            .iter()
+            .map(String::as_str)
+            .filter(|a| !a.starts_with('-'))
+            .collect();
+        let has_destruct = positional
+            .iter()
+            .any(|a| matches!(*a, "stop" | "disable" | "mask"));
+        let targets_self = positional.iter().any(|a| {
+            let base = a.strip_suffix(".service").unwrap_or(a);
+            matches!(base, "chuan" | "chuan-hostd")
+        });
+        if has_destruct && targets_self {
+            return Err("拒绝停止或禁用 chuan / chuan-hostd（D22 自毁防护）".into());
+        }
+    }
+    Ok(())
+}
+
+async fn read_capped<R: AsyncRead + Unpin>(mut r: R, cap: usize) -> std::io::Result<(String, bool)> {
+    let mut kept: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = r.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        if kept.len() < cap + 4 {
+            let take = (cap + 4 - kept.len()).min(n);
+            kept.extend_from_slice(&buf[..take]);
+            if take < n {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+    }
+    let mut s = String::from_utf8_lossy(&kept).into_owned();
+    truncate(&mut s, &mut truncated);
+    Ok((s, truncated))
+}
+
 /// 审计：一行一条 JSONL。写失败只记日志，不影响执行结果（审计不能反过来阻断运维）。
 fn audit_log(path: &Path, grant_index: usize, argv: &[String], code: Option<i32>, ms: u128) {
     let line = serde_json::json!({
@@ -154,13 +230,29 @@ async fn handle(mut stream: UnixStream, cfg: &HostdConfig, grants: &GrantsCache)
     }
 
     let (rd, mut wr) = stream.split();
-    let mut line = String::new();
-    if BufReader::new(rd).read_line(&mut line).await? == 0 {
+    let mut buf = Vec::new();
+    let n = BufReader::new(rd.take((MAX_REQ_BYTES + 1) as u64))
+        .read_until(b'\n', &mut buf)
+        .await?;
+    if n == 0 {
         return Ok(());
     }
     let started = Instant::now();
 
-    let resp = match serde_json::from_str::<Request>(&line) {
+    let resp = if buf.len() > MAX_REQ_BYTES {
+        Response {
+            ok: false,
+            code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: false,
+            grant_index: 0,
+            error: Some(format!("请求过大（上限 {MAX_REQ_BYTES} 字节）")),
+            snapshot: None,
+        }
+    } else {
+        let line = String::from_utf8_lossy(&buf);
+        match serde_json::from_str::<Request>(&line) {
         Err(e) => Response {
             ok: false,
             code: None,
@@ -182,6 +274,18 @@ async fn handle(mut stream: UnixStream, cfg: &HostdConfig, grants: &GrantsCache)
             snapshot: None,
         },
         Ok(req) => {
+            if let Err(reason) = validate_argv(&req.argv) {
+                Response {
+                    ok: false,
+                    code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    truncated: false,
+                    grant_index: 0,
+                    snapshot: None,
+                    error: Some(reason),
+                }
+            } else {
             let grants_now = grants.current();
             match match_grant(&grants_now, &req.argv) {
                 None => {
@@ -219,30 +323,8 @@ async fn handle(mut stream: UnixStream, cfg: &HostdConfig, grants: &GrantsCache)
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped())
                         .kill_on_drop(true);
-                    let out = tokio::time::timeout(
-                        Duration::from_millis(DEFAULT_TIMEOUT_MS),
-                        cmd.output(),
-                    )
-                    .await;
-                    let mut r = match out {
-                        Ok(Ok(o)) => {
-                            let mut stdout = String::from_utf8_lossy(&o.stdout).into_owned();
-                            let mut stderr = String::from_utf8_lossy(&o.stderr).into_owned();
-                            let mut truncated = false;
-                            truncate(&mut stdout, &mut truncated);
-                            truncate(&mut stderr, &mut truncated);
-                            Response {
-                                ok: o.status.success(),
-                                code: o.status.code(),
-                                stdout,
-                                stderr,
-                                truncated,
-                                grant_index: idx,
-                                error: None,
-                                snapshot: snapshot.clone(),
-                            }
-                        }
-                        Ok(Err(e)) => Response {
+                    let r = match cmd.spawn() {
+                        Err(e) => Response {
                             ok: false,
                             code: None,
                             stdout: String::new(),
@@ -252,21 +334,70 @@ async fn handle(mut stream: UnixStream, cfg: &HostdConfig, grants: &GrantsCache)
                             error: Some(format!("启动失败：{e}")),
                             snapshot: snapshot.clone(),
                         },
-                        Err(_) => Response {
-                            ok: false,
-                            code: None,
-                            stdout: String::new(),
-                            stderr: String::new(),
-                            truncated: false,
-                            grant_index: idx,
-                            error: Some(format!("超时（{}ms）", DEFAULT_TIMEOUT_MS)),
-                            snapshot: snapshot.clone(),
-                        },
+                        Ok(mut child) => {
+                            let stdout_pipe = child.stdout.take().expect("piped");
+                            let stderr_pipe = child.stderr.take().expect("piped");
+                            let fut = async {
+                                tokio::join!(
+                                    read_capped(stdout_pipe, OUTPUT_CAP),
+                                    read_capped(stderr_pipe, OUTPUT_CAP),
+                                    child.wait()
+                                )
+                            };
+                            match tokio::time::timeout(Duration::from_millis(DEFAULT_TIMEOUT_MS), fut).await {
+                                Ok((Ok((stdout, t1)), Ok((stderr, t2)), Ok(status))) => Response {
+                                    ok: status.success(),
+                                    code: status.code(),
+                                    stdout,
+                                    stderr,
+                                    truncated: t1 || t2,
+                                    grant_index: idx,
+                                    error: None,
+                                    snapshot: snapshot.clone(),
+                                },
+                                Ok((_, _, Err(e))) => Response {
+                                    ok: false,
+                                    code: None,
+                                    stdout: String::new(),
+                                    stderr: String::new(),
+                                    truncated: false,
+                                    grant_index: idx,
+                                    error: Some(format!("执行失败：{e}")),
+                                    snapshot: snapshot.clone(),
+                                },
+                                Ok((Err(e), _, _)) | Ok((_, Err(e), _)) => Response {
+                                    ok: false,
+                                    code: None,
+                                    stdout: String::new(),
+                                    stderr: String::new(),
+                                    truncated: false,
+                                    grant_index: idx,
+                                    error: Some(format!("读取输出失败：{e}")),
+                                    snapshot: snapshot.clone(),
+                                },
+                                Err(_) => {
+                                    let _ = child.start_kill();
+                                    let _ = child.wait().await;
+                                    Response {
+                                        ok: false,
+                                        code: None,
+                                        stdout: String::new(),
+                                        stderr: String::new(),
+                                        truncated: false,
+                                        grant_index: idx,
+                                        error: Some(format!("超时（{}ms）", DEFAULT_TIMEOUT_MS)),
+                                        snapshot: snapshot.clone(),
+                                    }
+                                }
+                            }
+                        }
                     };
                     audit_log(&cfg.audit, idx, &req.argv, r.code, started.elapsed().as_millis());
                     r
                 }
             }
+            }
+        }
         }
     };
 
@@ -423,5 +554,30 @@ approval = "once"
         assert!(t);
         assert!(s.len() <= OUTPUT_CAP);
         assert!(std::str::from_utf8(s.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn validate_argv_blocks_self_destruct_and_protected_paths() {
+        assert!(validate_argv(&[
+            "/usr/bin/systemctl".into(),
+            "stop".into(),
+            "chuan.service".into()
+        ])
+        .is_err());
+        assert!(validate_argv(&[
+            "/usr/bin/systemctl".into(),
+            "disable".into(),
+            "chuan-hostd".into()
+        ])
+        .is_err());
+        // restart 与无关服务允许通过通用校验（是否放行仍看 grant 表）
+        assert!(validate_argv(&[
+            "/usr/bin/systemctl".into(),
+            "restart".into(),
+            "cups".into()
+        ])
+        .is_ok());
+        assert!(validate_argv(&["/bin/cat".into(), "/etc/chuan/secrets/k".into()]).is_err());
+        assert!(validate_argv(&["/bin/cat".into(), "/var/log/../etc/passwd".into()]).is_err());
     }
 }

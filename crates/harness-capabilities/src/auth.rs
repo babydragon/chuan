@@ -27,8 +27,15 @@ pub struct SecretFile {
 
 impl SecretFile {
     pub fn load(path: &Path) -> Result<Self, String> {
-        let raw = std::fs::read_to_string(path)
-            .map_err(|e| format!("读取凭据 {} 失败：{e}", path.display()))?;
+        Self::load_with(path, &crate::secrets::SecretStore::plaintext_only())
+    }
+
+    pub fn load_with(path: &Path, secrets: &crate::secrets::SecretStore) -> Result<Self, String> {
+        let raw = secrets.read_token_file(path)?;
+        Ok(Self::parse(&raw))
+    }
+
+    pub fn parse(raw: &str) -> Self {
         let mut lines = Vec::new();
         let mut kv = BTreeMap::new();
         for line in raw.lines() {
@@ -44,7 +51,7 @@ impl SecretFile {
             }
             lines.push(line.to_owned());
         }
-        Ok(Self { lines, kv })
+        Self { lines, kv }
     }
 
     /// 按需取：优先键名，其次第 `nth` 个非空行（0 起）。

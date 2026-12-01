@@ -141,6 +141,7 @@ install = "ask"    # 装依赖（pip/npm）
 host_observe = "allow"
 host = "ask"
 host_elevated = "deny"
+remote = "ask"      # 远端运维（SSH）：默认逐条确认
 # 额外加严的工具名（只能加严，不能放松 host_elevated = "deny"）
 require_approval = []
 

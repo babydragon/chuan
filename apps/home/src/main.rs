@@ -13,6 +13,7 @@ mod oauth_mcp;
 mod model_pick;
 mod model_window;
 mod offsets;
+mod secrets_cli;
 mod system_prompt;
 mod workspace_gc;
 
@@ -26,7 +27,7 @@ use harness_capabilities::{
     KbReadTool, KbSearchTool, KbSelectTool, PublishPlaybookTool, RollbackPlaybookTool,
     NetLogTool, OauthManifestTool, PlaybookTool, PublishSkillTool, ReadTool, RememberTool, RemindersTool, RemindTool,
     RoleTool,
-    RollbackSkillTool, RunSkillTool, SandboxProfile, SendFileTool, ServiceTool, SkillCatalog, SysTool, TaskTool,
+    RollbackSkillTool, RunSkillTool, SandboxProfile, SendFileTool, ServiceTool, SkillCatalog, SshTool, SysTool, TaskTool,
     WebFetchTool,
     WriteTool,
 };
@@ -100,6 +101,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    if argv.get(1).map(String::as_str) == Some("secrets") {
+        if let Err(e) = secrets_cli::run(&argv[2..]) {
+            eprintln!("secrets: {e}");
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
+
     let cli = match config::Cli::parse(std::env::args()) {
         Ok(c) => c,
         Err(e) => {
@@ -148,8 +157,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
         let path = std::path::Path::new(&credential_path);
+        let secrets = harness_capabilities::SecretStore::from_env()
+            .unwrap_or_else(|e| die_config(format!("加载主密钥失败：{e}")));
         // 合并而不是覆盖：同一个微信号重扫 → 更新那一条；新的人 → 追加
-        let mut book = match Accounts::load(path) {
+        let mut book = match load_weixin_accounts(path, &secrets) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Accounts::default(),
             Err(e) => die_config(format!("读取 {credential_path} 失败：{e}")),
@@ -157,7 +168,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let who = cred.user_id.clone();
         let bot = cred.bot_id.clone();
         book.upsert(cred);
-        book.save(path)
+        save_weixin_accounts(&book, path, &secrets)
             .map_err(|e| -> Box<dyn std::error::Error> {
                 format!("写凭据 {credential_path} 失败：{e}").into()
             })?;
@@ -271,6 +282,11 @@ async fn daemon(cfg: &config::Config) -> Result<(), Box<dyn std::error::Error>> 
         );
     }
 
+    match cfg.secrets.fingerprint() {
+        Some(fp) => println!("secrets: CHUAN_SEC_V1 (fingerprint={fp})"),
+        None => println!("secrets: plaintext-compat (未加载 chuan_master)"),
+    }
+
     let mut channels: Vec<Arc<dyn Channel>> = Vec::new();
     for name in &cfg.enabled_channels {
         // 外部适配器优先：同名时由 socket 实现接管（D44，便于微信平滑迁移）
@@ -285,7 +301,10 @@ async fn daemon(cfg: &config::Config) -> Result<(), Box<dyn std::error::Error>> 
         }
         match name.as_str() {
         "weixin" => {
-            let book = match Accounts::load(std::path::Path::new(&cfg.weixin_credential)) {
+            let book = match load_weixin_accounts(
+                std::path::Path::new(&cfg.weixin_credential),
+                &cfg.secrets,
+            ) {
                 Ok(b) => b,
                 Err(e) => die_config(format!(
                     "读取微信凭据 {} 失败：{e}（先跑 `chuan weixin-login`）",
@@ -505,29 +524,51 @@ async fn daemon(cfg: &config::Config) -> Result<(), Box<dyn std::error::Error>> 
         println!("http services: {}", names.join(", "));
     }
     let http_svc = HttpServiceTool::with_proxy(cfg.services.clone(), &cfg.net_log, &cfg.proxy)?;
+    http_svc.set_secrets(cfg.secrets.clone());
     tools.register(Arc::clone(&http_svc) as Arc<dyn harness_kernel::Tool>);
+    let ssh_tool = SshTool::new(cfg.ssh_hosts.clone(), &cfg.ssh_log);
+    ssh_tool.set_secrets(cfg.secrets.clone());
+    if !cfg.ssh_hosts.is_empty() {
+        let names: Vec<&str> = cfg.ssh_hosts.iter().map(|h| h.name.as_str()).collect();
+        println!("ssh hosts: {}", names.join(", "));
+    }
+    tools.register(Arc::clone(&ssh_tool) as Arc<dyn harness_kernel::Tool>);
     // OAuth helper 把 access_token 写在 <state>/oauth/<provider>/ 下；
     // 那是第二个合法凭据来源（helper 可写、核心只读），`service add` 要认它。
     let state_root = std::path::Path::new(&cfg.db)
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| std::path::PathBuf::from("/var/lib/chuan"));
-    tools.register(
-        ServiceTool::new(
-            cfg.config_dir.join("services.d"),
-            cfg.config_dir.join("secrets"),
-            Arc::clone(&mcp),
-            Arc::clone(&http_svc),
-        )
-        .with_oauth_root(state_root.join("oauth"))
-        .with_proxy(cfg.proxy.clone()),
-    );
+    let mut svc_tool = ServiceTool::new(
+        cfg.config_dir.join("services.d"),
+        cfg.config_dir.join("secrets"),
+        Arc::clone(&mcp),
+        Arc::clone(&http_svc),
+    )
+    .with_oauth_root(state_root.join("oauth"))
+    .with_secrets(cfg.secrets.clone())
+    .with_ssh(Arc::clone(&ssh_tool))
+    .with_proxy(cfg.proxy.clone());
+    if let Ok(cred_dir) = std::env::var("CREDENTIALS_DIRECTORY") {
+        let trimmed = cred_dir.trim();
+        if !trimmed.is_empty() {
+            svc_tool = svc_tool.with_credentials_root(std::path::PathBuf::from(trimmed));
+        }
+    }
+    tools.register(svc_tool);
     // OAuth provider 清单（改自身 → 审批）：装完不用重启，helper 每次调用都重读。
     // 目录跟 services.d 同级（D48）：配置在 <config>，token 状态在 <state>。
-    tools.register(OauthManifestTool::new(
-        cfg.config_dir.join("oauth/providers.d"),
-        state_root.join("oauth"),
-    ));
+    tools.register(
+        OauthManifestTool::new(
+            cfg.config_dir.join("oauth/providers.d"),
+            state_root.join("oauth"),
+        )
+        .with_secret_roots(vec![
+            cfg.config_dir.join("secrets"),
+            cfg.config_dir.join("oauth"),
+        ])
+        .with_workspace(&cfg.workspace),
+    );
     tools.register(NetLogTool::new(&cfg.net_log));
     let playbook_builtins = vec![
         ("import-skill", crate::system_prompt::IMPORT),
@@ -738,8 +779,8 @@ async fn daemon(cfg: &config::Config) -> Result<(), Box<dyn std::error::Error>> 
             }),
             host_paths: Some(format!(
                 "宿主路径（你在沙盒里看不到，只用于回答“该放哪/在哪改”；不要试图读取，也永远不要索取凭据内容）：\n\
-                 - 凭据目录：{secrets}/（每个服务一个文件，权限 0600，由主人创建）\n\
-                 - 配置文件：{config}/chuan.toml；运行期新增的服务：{config}/services.d/<name>.toml\n\
+                 - 凭据目录：{secrets}/（每个服务一个文件；SSH 私钥放 {secrets}/ssh/<name>，由主人创建）\n\
+                 - 配置文件：{config}/chuan.toml；运行期新增的服务/SSH 主机：{config}/services.d/<name>.toml\n\
                  - playbook：{config}/playbooks/<topic>.md（用 playbook 工具取）\n\
                  - 技能：{skills}（用 publish_skill / rollback_skill 管理）\n\
                  - 文件库：{files}；聊天附件：{media}\n\
@@ -831,6 +872,44 @@ async fn daemon(cfg: &config::Config) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
+/// 读取微信多账号凭据：兼容明文与 `CHUAN_SEC_V1` 加密信封（AAD = `weixin:accounts`）。
+fn load_weixin_accounts(
+    path: &std::path::Path,
+    secrets: &harness_capabilities::SecretStore,
+) -> std::io::Result<Accounts> {
+    let raw = std::fs::read(path)?;
+    let plain = secrets
+        .open(harness_capabilities::SecretStore::aad_weixin(), &raw)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Accounts::from_bytes(&plain)
+}
+
+/// 原子写回微信多账号凭据：加载主密钥时以 `CHUAN_SEC_V1` 加密落盘，权限 `0640` 并继承父目录属主。
+fn save_weixin_accounts(
+    book: &Accounts,
+    path: &std::path::Path,
+    secrets: &harness_capabilities::SecretStore,
+) -> std::io::Result<()> {
+    let bytes = book.to_bytes()?;
+    secrets
+        .write_atomic(
+            path,
+            harness_capabilities::SecretStore::aad_weixin(),
+            &bytes,
+            0o640,
+            true,
+        )
+        .map_err(std::io::Error::other)?;
+    #[cfg(unix)]
+    {
+        if let Some(meta) = path.parent().and_then(|d| std::fs::metadata(d).ok()) {
+            use std::os::unix::fs::MetadataExt;
+            let _ = std::os::unix::fs::chown(path, Some(meta.uid()), Some(meta.gid()));
+        }
+    }
+    Ok(())
+}
+
 /// venv 探针：能跑 `python3 -m pip --version` 才算可用（只跑 `import sys` 不够——
 /// ensurepip 缺失时 python 可执行、pip 却不存在）。失败时返回可读原因，直接进日志。
 fn venv_probe(py: &std::path::Path) -> Result<(), String> {
@@ -909,5 +988,44 @@ mod venv_tests {
         let err = venv_probe(&d).unwrap_err();
         assert!(err.contains("No module named pip"), "{err}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod weixin_secrets_tests {
+    use super::*;
+    use harness_capabilities::SecretStore;
+
+    #[test]
+    fn weixin_accounts_roundtrip_plaintext_and_encrypted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("weixin.json");
+        let mut book = Accounts::default();
+        book.upsert(harness_channels::weixin::Credential {
+            bot_token: "wx-secret-token-1".into(),
+            bot_id: "bot@im.bot".into(),
+            user_id: "user@im.wechat".into(),
+            base_url: "https://ilinkai.weixin.qq.com".into(),
+        });
+
+        // 明文模式
+        let plain_store = SecretStore::plaintext_only();
+        save_weixin_accounts(&book, &path, &plain_store).unwrap();
+        assert!(!SecretStore::is_encrypted(&std::fs::read(&path).unwrap()));
+        let loaded = load_weixin_accounts(&path, &plain_store).unwrap();
+        assert_eq!(loaded.accounts[0].bot_token, "wx-secret-token-1");
+
+        // 加密模式
+        let enc_store = SecretStore::from_key_bytes([0x8e; 32], "test");
+        save_weixin_accounts(&book, &path, &enc_store).unwrap();
+        let disk = std::fs::read(&path).unwrap();
+        assert!(SecretStore::is_encrypted(&disk));
+        let loaded_enc = load_weixin_accounts(&path, &enc_store).unwrap();
+        assert_eq!(loaded_enc.accounts[0].bot_token, "wx-secret-token-1");
+
+        // 无主密钥 / 错误主密钥不能读出
+        assert!(load_weixin_accounts(&path, &plain_store).is_err());
+        let wrong_store = SecretStore::from_key_bytes([0x11; 32], "wrong");
+        assert!(load_weixin_accounts(&path, &wrong_store).is_err());
     }
 }

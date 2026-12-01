@@ -66,7 +66,7 @@ run_case() {
   set -e
   [[ $rc -eq 0 ]] || fail "$name: 退出码 $rc（预期 0）\n$(tail -5 "$out")"
   local n
-  n=$(grep -c "→ /usr/local/bin/chuan" "$out" || true)
+  n=$(grep -cE "→ (.*)?/usr/local/bin/chuan" "$out" || true)
   [[ "$n" == "1" ]] || fail "$name: 安装步骤出现 $n 次（预期 1，说明下载分支后没有 exit）"
   grep -q "校验通过（SHA256SUMS）" "$out" || fail "$name: 没走 SHA256SUMS 校验"
   # 反引号写在未加引号的 heredoc 里会被当成命令替换真的执行（真实事故：
@@ -82,6 +82,16 @@ run_case() {
 
 # 1. 无代理参数
 run_case plain
+grep -q "systemd/system/chuan-oauth-mcp.service" "$WORK/plain.log" \
+  && fail "plain：未带 --with-opentunnel 且目标不存在时不应安装 chuan-oauth-mcp.service"
+
+# 1b. 已安装过 chuan-oauth-mcp.service 时，不带 --with-opentunnel 也要同步更新 unit
+EXIST_ROOT="$WORK/exist-oauth"
+mkdir -p "$EXIST_ROOT/etc/systemd/system"
+printf '[Unit]\nDescription=old\n' > "$EXIST_ROOT/etc/systemd/system/chuan-oauth-mcp.service"
+CHUAN_ROOT="$EXIST_ROOT" run_case upgrade_oauth
+grep -q "systemd/system/chuan-oauth-mcp.service" "$WORK/upgrade_oauth.log" \
+  || fail "upgrade_oauth：已有 chuan-oauth-mcp.service 时升级未同步更新 unit"
 # 2. --proxy URL（参数解析顺序：在其它参数之后，最容易踩 shift 错位）
 run_case proxy_after --proxy http://127.0.0.1:9
 # 3. --proxy=URL
@@ -129,6 +139,12 @@ printf 'ReadWritePaths=/srv/data2\n' > "$t/unit"
 out=$(missing_rw_paths "$t/c.toml" "$t/unit")
 [[ "$out" == "/srv/data" ]] || fail "目录边界判定错（得到 [$out]）"
 
+# 8. 无 sudo 路径也要校验仓库内 chuan.service 放开了全部自改配置子目录
+for d in playbooks services.d roles commands.d capabilities oauth/providers.d; do
+  grep -q -- "/etc/chuan/$d" "$REPO_ROOT/deploy/chuan.service" \
+    || fail "deploy/chuan.service 的 ReadWritePaths 缺少 /etc/chuan/$d"
+done
+
 # ---------- 真装一次到临时根，验证目录与权限（含"修正历史安装"）----------
 if sudo -n true 2>/dev/null; then
   ROOT="$(mktemp -d)"
@@ -139,8 +155,13 @@ if sudo -n true 2>/dev/null; then
   sudo install -d -m 0700 -o root -g root "$ROOT/etc/chuan/secrets"
   printf 'x\n' | sudo tee "$ROOT/etc/chuan/secrets/telegram_token" >/dev/null
   printf 'y\n' | sudo tee "$ROOT/etc/chuan/secrets/weread_token" >/dev/null
+  printf 'z\n' | sudo tee "$ROOT/etc/chuan/secrets/chuan_master" >/dev/null
+  printf 'c\n' | sudo tee "$ROOT/etc/chuan/secrets/chuan_master.cred" >/dev/null
+  printf 'b\n' | sudo tee "$ROOT/etc/chuan/secrets/weread_token.bak" >/dev/null
   printf 'a = 1\n' | sudo tee "$ROOT/etc/chuan/chuan.toml" >/dev/null
-  sudo chmod 0644 "$ROOT/etc/chuan/secrets/telegram_token" "$ROOT/etc/chuan/secrets/weread_token" "$ROOT/etc/chuan/chuan.toml"
+  sudo chmod 0644 "$ROOT/etc/chuan/secrets/telegram_token" "$ROOT/etc/chuan/secrets/weread_token" \
+    "$ROOT/etc/chuan/secrets/chuan_master" "$ROOT/etc/chuan/secrets/chuan_master.cred" \
+    "$ROOT/etc/chuan/secrets/weread_token.bak" "$ROOT/etc/chuan/chuan.toml"
 
   sudo env CHUAN_ROOT="$ROOT" CHUAN_USER="$U" CHUAN_GROUP="$G" \
       BIN_SRC="$WORK/pkg/chuan" bash "$REPO_ROOT/deploy/install.sh" --no-enable > "$WORK/real.log" 2>&1 \
@@ -156,8 +177,11 @@ if sudo -n true 2>/dev/null; then
   expect "prompts"    /etc/chuan/prompts          "750 root:$G"
   expect "状态目录"   /var/lib/chuan              "750 $U:$G"
   expect "配置(已有)" /etc/chuan/chuan.toml       "640 root:$G"
-  # LoadCredential 引用的凭据：root 独占；其它服务 token：组可读
+  # LoadCredential / chuan_master / *.cred / *.bak 引用或保护文件：root 独占；其它服务 token：组可读
   expect "telegram"   /etc/chuan/secrets/telegram_token "400 root:root"
+  expect "master"     /etc/chuan/secrets/chuan_master   "400 root:root"
+  expect "cred"       /etc/chuan/secrets/chuan_master.cred "400 root:root"
+  expect "bak"        /etc/chuan/secrets/weread_token.bak  "400 root:root"
   expect "服务 token" /etc/chuan/secrets/weread_token   "440 root:$G"
   expect "二进制"     /usr/local/bin/chuan        "755 root:root"
   expect "unit"       /etc/systemd/system/chuan.service "644 root:root"
@@ -170,7 +194,7 @@ if sudo -n true 2>/dev/null; then
   # unit 必须把 agent 会写的配置子目录放开：ProtectSystem=strict 下 /etc 只读，
   # 漏一个就是"装好了但工具写不进去"（publish_playbook 就这么失败过）。
   unit="$ROOT/etc/systemd/system/chuan.service"
-  for d in playbooks services.d roles commands.d capabilities; do
+  for d in playbooks services.d roles commands.d capabilities oauth/providers.d; do
     grep -q -- "/etc/chuan/$d" "$unit" || fail "unit 的 ReadWritePaths 缺少 /etc/chuan/$d"
   done
   # 同一条规则的另一半：授权表里标了 rw 的路径也必须在 unit 里放开，

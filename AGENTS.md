@@ -47,7 +47,7 @@
 4. **恢复按崩溃点分级**，不重放整个 turn；副作用分 `Pure` / `Idempotent{key}` / `External`。
 5. **`call_dispatched` 是"从未执行"与"执行后丢结果"的唯一分界**；`External` 永不自动重发。
 6. **三段式执行**：短事务写意图 → 无事务执行（含审批）→ 短事务写结果。**事务内禁止**执行工具、调 LLM、发消息、等审批。
-7. **授权轴是执行域，不是命令黑名单**：共 8 个（`sandbox` 沙盒内，免审批 / `self_modify` 改自身 / `outbound` 出网 / `lan` 内网调试 / `install` 装依赖 / `host` 宿主执行 L1 / `host_elevated` 宿主提权 L2 / `host_observe` 宿主观测 L3），见 `harness-kernel/src/policy.rs`；`[policy]` 按域配置，`require_approval` 只能加严、不能放松。
+7. **授权轴是执行域，不是命令黑名单**：共 9 个（`sandbox` 沙盒内，免审批 / `self_modify` 改自身 / `outbound` 出网 / `lan` 内网调试 / `install` 装依赖 / `host` 宿主执行 L1 / `host_elevated` 宿主提权 L2 / `host_observe` 宿主观测 L3 / `remote` 远端运维 SSH），见 `harness-kernel/src/policy.rs`；`[policy]` 按域配置，`require_approval` 只能加严、不能放松。
 8. **沙盒是安全边界**：白名单挂载（**绝不 `ro-bind /`**）、`/home` 不可见、默认断网、cgroup 内存与 pids 硬限、超时 `killpg`。
    联网是**独立 lane**（`lan_exec`、声明 `network: true` 的技能），不是默认能力；额外宿主挂载只能由主人在 `[sandbox] mounts` 里显式授权。
 9. **出网只有两条路，且都留痕**：宿主 `web_fetch` 代取（拒绝内网/回环地址、逐次写审计日志）；或技能声明 `network: true` 走联网 lane。
@@ -180,6 +180,7 @@ apps/<name>/            # 薄二进制 crate + config/prompts/skills/evals
 | 12 | `docs/EXTENSIONS.md` | 通道适配器协议与 OAuth 旁路（设计，未实现；D44/D45/D46） |
 | 13 | `docs/DINGTALK.md` | 钉钉通道调研：收发能力、限制、与 webhook 机器人对比（暂不采用） |
 | 14 | `docs/OAUTH-PROVIDERS.md` | OAuth provider manifest：agent 起草、主人批准、helper 执行（设计，未实现） |
+| 15 | `docs/SECURITY.md` | 统一安全文档：威胁模型、隔离与凭据总览、第三方安全审阅发现与加固路线 |
 
 图：`docs/architecture.png`（源 `docs/architecture.dot`）。
 沙盒验证脚本：`deploy/verify-sandbox.sh`。

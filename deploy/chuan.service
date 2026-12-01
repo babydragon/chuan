@@ -28,11 +28,15 @@ ConfigurationDirectoryMode=0750
 RuntimeDirectory=chuan
 RuntimeDirectoryMode=0755
 
-# 凭据：root 读取，按 fd 注入，不进 environ（见 docs/OPS.md §2）
+# 凭据：root 读取，按 fd 注入，不进 environ（见 docs/OPS.md §2 与 docs/SECURITY.md §4）
 LoadCredential=telegram_token:/etc/chuan/secrets/telegram_token
 LoadCredential=zai_key:/etc/chuan/secrets/zai_key
 Environment=CHUAN_TELEGRAM_TOKEN_FILE=%d/telegram_token
 Environment=CHUAN_KEY_FILE=%d/zai_key
+# 启用统一加密底座（`chuan secrets init-master`）后，不要直接改本 unit（升级会被 install.sh 覆盖）；
+# 用 drop-in `/etc/systemd/system/chuan.service.d/master-key.conf` 注入加密后的主密钥：
+#   [Service]
+#   LoadCredentialEncrypted=chuan_master:/etc/chuan/secrets/chuan_master.cred
 
 Environment=MALLOC_ARENA_MAX=2
 
@@ -56,7 +60,7 @@ ReadWritePaths=/var/lib/chuan
 # agent 会改的配置子目录（自改事务，D35）：ProtectSystem=strict 下 /etc 是只读的，
 # 不显式放开就是 EROFS——本机就出过"publish_playbook 写临时文件被拒"。
 # 只放开这几个子目录；chuan.toml 与 secrets 仍只读。前缀 `-`：目录缺失时不拖垮启动。
-ReadWritePaths=-/etc/chuan/playbooks -/etc/chuan/services.d -/etc/chuan/roles -/etc/chuan/commands.d -/etc/chuan/capabilities
+ReadWritePaths=-/etc/chuan/playbooks -/etc/chuan/services.d -/etc/chuan/roles -/etc/chuan/commands.d -/etc/chuan/capabilities -/etc/chuan/oauth/providers.d
 # 可写「天花板」：通用挂载点在这里**一次性**放开，之后加可写目录只改 chuan.toml 的
 # [host.path]，不用再动 unit。
 #   /mnt    网络盘、永久挂载（NAS 之类）

@@ -1022,3 +1022,73 @@ async fn configured_content_type_is_not_duplicated() {
         "配置的 Content-Type 没有生效：\n{raw}"
     );
 }
+
+#[tokio::test]
+async fn encrypted_token_file_authenticates_and_scrubs_output() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let seen_c = std::sync::Arc::clone(&seen);
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            *seen_c.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = "ok echoed secret-enc-token-42 here";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = harness_capabilities::SecretStore::from_key_bytes([0x6c; 32], "test");
+    let token_file = dir.path().join("api_token");
+    secrets
+        .write_encrypted_atomic(
+            &token_file,
+            &harness_capabilities::SecretStore::aad_for_token_file(&token_file),
+            b"secret-enc-token-42\n",
+            0o600,
+        )
+        .unwrap();
+
+    let log = dir.path().join("net.jsonl");
+    let tool = HttpServiceTool::new(
+        vec![Service {
+            name: "demo".into(),
+            base: format!("http://{addr}"),
+            token_file: Some(token_file),
+            header: "Authorization: Bearer {token}".into(),
+            ..Default::default()
+        }],
+        &log,
+    )
+    .unwrap();
+    tool.set_secrets(secrets);
+
+    let ws = Workspace {
+        run: harness_kernel::RunId("r".into()),
+        root: dir.path().to_string_lossy().into(),
+    };
+    let env = harness_capabilities::NullEnv;
+    let ctx = ctx_for(&ws, &env);
+
+    let out = tool
+        .execute(
+            serde_json::json!({"service":"demo","method":"GET","path":"/ping"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let raw_req = seen.lock().unwrap().clone();
+    assert!(
+        raw_req.contains("secret-enc-token-42") && raw_req.to_lowercase().contains("authorization: bearer secret-enc-token-42"),
+        "未注入解密后的 token：\n{raw_req}"
+    );
+    let out_text = format!("{:?}", out.content);
+    assert!(!out_text.contains("secret-enc-token-42"), "输出未脱敏：{out_text}");
+}

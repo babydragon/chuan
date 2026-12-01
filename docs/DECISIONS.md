@@ -1696,3 +1696,39 @@ provider manifest、手工写 `services.d` 片段、授权后再 `systemctl rest
 
 **反悔成本**：低。工具只写配置文件；关掉它不影响手动安装路径，自动刷新也可以用
 `auth_refresh` 手动替代。
+
+---
+
+## D50 · 统一 Master Key + 信封加密底座（`CHUAN_SEC_V1`）
+
+**背景**：`v0.4.0` 中静态服务 token、`weixin.json`、OAuth `tokens.json`/`access_token`/`mcp-token`/`pending.json` 均明文落盘；若把每条新增凭据逐个写进 `chuan.service` 的 `LoadCredentialEncrypted=`，又与 D48/D49（新增服务不动 unit、不重启进程）直接冲突。同时引入 SSH 客户端前需保证高价值私钥从第一天起即加密落盘。
+
+**决定**：
+1. **两层密钥**：systemd（通过不受 `install.sh` 升级覆盖的 `.d/*.conf` drop-in）仅托管固定 ≤3 条引导根凭据（`telegram_token`、`zai_key`、`chuan_master`）；业务凭据全部使用 `chuan_master`（32B）在宿主进程按需解密。开发机或 CLI 运维通过 `CHUAN_MASTER_KEY_FILE` 或 `--master-key` 提供（校验权限位过宽即拒）。
+2. **信封格式与 AAD 绑定**：采用 `CHUAN_SEC_V1`（12B 魔数 + 12B 随机 Nonce + `ring::aead::AES_256_GCM` 密文与 Tag），复用 `rustls` 已引入的 `ring 0.17.14`，不新增重型依赖，也不进入 `harness-kernel`。强制写入按用途划分的 AAD（`secret:<name>`、`ssh:<name>`、`weixin:accounts`、`oauth_tokens:<provider>`、`oauth_pending:<provider>`、`oauth_access:<provider>`、`oauth_mcp:mcp-token`），防止跨用途改名替换密文。
+3. **目录与保留路径隔离**：未来 SSH 私钥独立放在 `<secrets>/ssh/<name>`；`ServiceTool::token_path` 放行 `<secrets>`、`<oauth>` 与 `$CREDENTIALS_DIRECTORY`，同时 `is_reserved_secret_path` 与 `oauth_provider::check_secret_file` 显式拒绝 `chuan_master*`、引导凭据、`weixin.json`、`*.cred`、`*.bak*` 及 `secrets/ssh/*`。
+4. **原地迁移与兼容**：未注入 `chuan_master` 时保持明文兼容（但对已加密的 `CHUAN_SEC_V1` 拒绝降级或覆盖）；提供 `chuan secrets {init-master,set,status,migrate,rekey}`。
+
+**理由**：既保持运行时 D49 的免改 unit 体验，又让备份误拷、目录读取泄露不再暴露业务令牌与未来 SSH 私钥；`Drop` 抹零 `MasterKey` 减小残留窗口。
+
+**代价与边界**：无硬件 TPM 的单板机上 `systemd-creds` 退回 host key，落盘加密仍不能抵御整盘物理离线提取，只防孤立文件/备份泄露（见 `docs/SECURITY.md §1.3`）。
+
+**反悔成本**：低。信封格式带版本魔数且 `SecretStore` 兼容明文；如需回退可先 `secrets migrate` 的 `.bak` 或写出明文并移除 drop-in。
+
+---
+
+## D51 · 远端运维（SSH）进程内实现（`russh` + `Domain::Remote`）
+
+**背景**：家庭部署里需要让 `chuan` 安全管理局域网内其它 SBC 与远端 VPS。若沿用 `host` 跑 `/usr/bin/ssh`，不仅私钥明文暴露给宿主子进程且无法复用 `SecretStore` 内存信封解密，也很难按远端主机/命令粒度写清审批卡并统一审计。
+
+**决定**：
+1. **纯 Rust 进程内客户端**：在 `harness-capabilities` 引入 `russh 0.65`（`default-features = false, features = ["ring", "rsa"]`），复用 `rustls` 已引入的 `ring 0.17.14`，不引入 `aws-lc-rs`，也不进入 `harness-kernel`。
+2. **复用 Phase 1 加密底座**：SSH 私钥统一放在 `<config>/secrets/ssh/<name>`（`CHUAN_SEC_V1`，AAD = `ssh:<name>`），仅在宿主内存解密并用后立即抹零；`ServiceTool::token_path` 与 `oauth_provider::check_secret_file` 禁止把 `secrets/ssh/*` 当成普通 HTTP/OAuth 凭据传出。
+3. **强制指纹钉死与高危域隔离**：新增第九执行域 `Domain::Remote`（默认 `Ask`，成员账号一律 `Blocked`），工具 `ssh` 设 `tier = 1`（子 agent 默认不可用）。`check_server_key` 强制常量时间比对配置的 `host_key`（`"SHA256:..."`），禁止 TOFU；所有调用写 `<state>/ssh-access.jsonl`，stdout/stderr 各截断至 64KB 并过 `leak::redact`。
+4. **可审计免审与硬白名单**：`allow_commands` 可限制命令前缀并拒绝对话中出现 shell 拼接符（`; & | $ > <` 等）；`auto_approve`（默认空）仅支持精确只读命令对主人免弹窗。
+
+**理由**：密钥零落地明文（甚至不经过 `/tmp` 或子进程环境变量）、无外部 `ssh` CLI 依赖、审批卡能清楚写出目标主机、指纹与远端命令。
+
+**代价**：增加 `russh` 及纯 Rust 密码学依赖树；不支持交互式 PTY（如 `vim`/`top`），定位明确为非交互式运维命令。
+
+**反悔成本**：中低。`ssh` 为独立工具与配置类型（`kind = "ssh"`），不改变既有 `http`/`mcp` 或沙盒语义。

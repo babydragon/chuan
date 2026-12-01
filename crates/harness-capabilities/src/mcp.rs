@@ -13,7 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use harness_kernel::{
-    Block, EffectClass, ErrorCode, SkillSource, Tool, ToolCtx, ToolError, ToolOutput, ToolSpec,
+    ActorRole, Block, EffectClass, EntryCheck, ErrorCode, SkillSource, Tool, ToolCtx, ToolError,
+    ToolOutput, ToolSpec,
 };
 
 /// 声明的协议版本；服务端不认时会在 initialize 回包里给它的版本，我们照单接受。
@@ -51,6 +52,8 @@ pub struct McpServer {
     session: Mutex<Option<String>>,
     id: AtomicU64,
     tools: Mutex<Vec<McpToolInfo>>,
+    who: Mutex<crate::commands::Who>,
+    secrets: Mutex<crate::secrets::SecretStore>,
 }
 
 impl McpServer {
@@ -100,7 +103,21 @@ impl McpServer {
             session: Mutex::new(None),
             id: AtomicU64::new(1),
             tools: Mutex::new(Vec::new()),
+            who: Mutex::new(crate::commands::Who::Owner),
+            secrets: Mutex::new(crate::secrets::SecretStore::plaintext_only()),
         }))
+    }
+
+    pub fn set_secrets(&self, secrets: crate::secrets::SecretStore) {
+        *self.secrets.lock().unwrap() = secrets;
+    }
+
+    pub fn set_who(&self, who: crate::commands::Who) {
+        *self.who.lock().unwrap() = who;
+    }
+
+    pub fn who(&self) -> crate::commands::Who {
+        *self.who.lock().unwrap()
     }
 
     /// 解析本次请求的鉴权头；`{token}` 每次从文件读，刷新后立即生效。
@@ -115,8 +132,9 @@ impl McpServer {
             .token_file
             .as_ref()
             .ok_or("需要 token 但没配 token_file")?;
-        let token = std::fs::read_to_string(file)
-            .map_err(|e| format!("读取 token 失败：{e}"))?
+        let secrets = self.secrets.lock().unwrap().clone();
+        let token = secrets
+            .read_token_file(file)?
             .trim()
             .to_owned();
         if token.is_empty() {
@@ -126,17 +144,26 @@ impl McpServer {
     }
 
     fn redact(&self, text: &str) -> String {
-        match self.auth().ok().flatten() {
-            Some((_, v)) => {
-                let secret = v.rsplit(' ').next().unwrap_or(&v);
-                if secret.len() < 6 {
-                    text.to_owned()
-                } else {
-                    text.replace(secret, "***")
+        let mut values: Vec<String> = Vec::new();
+        let secrets = self.secrets.lock().unwrap().clone();
+        if let Some(file) = &self.token_file {
+            if let Ok(raw) = secrets.read_token_file(file) {
+                for line in raw.lines() {
+                    let t = line.trim();
+                    if !t.is_empty() {
+                        values.push(t.to_owned());
+                    }
                 }
             }
-            None => text.to_owned(),
         }
+        if let Some((_, v)) = self.auth().ok().flatten() {
+            values.push(v.clone());
+            if let Some(last) = v.rsplit(' ').next() {
+                values.push(last.to_owned());
+            }
+        }
+        let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+        harness_kernel::leak::scrub_values(text, &refs)
     }
 
     /// 发一条 JSON-RPC。`id=None` 表示通知（不等结果）。
@@ -330,7 +357,7 @@ impl McpServer {
         if is_error {
             return Err(self.redact(out.trim()));
         }
-        Ok(out.trim().to_owned())
+        Ok(self.redact(out.trim()))
     }
 }
 
@@ -498,8 +525,25 @@ impl Tool for McpCallTool {
         EffectClass::External
     }
 
+    fn tier(&self) -> u8 {
+        1
+    }
+
     fn domain(&self) -> harness_kernel::Domain {
         harness_kernel::Domain::Outbound
+    }
+
+    fn command_entry(&self, args: &serde_json::Value, role: ActorRole) -> EntryCheck {
+        if role == ActorRole::Owner {
+            return EntryCheck::NotApplicable;
+        }
+        let Some(server) = args.get("server").and_then(|v| v.as_str()) else {
+            return EntryCheck::NotApplicable;
+        };
+        match self.hub.get(server) {
+            Some(s) if s.who() == crate::commands::Who::Anyone => EntryCheck::NotApplicable,
+            _ => EntryCheck::Denied("这个外部服务目前只有部分账号能用。".into()),
+        }
     }
 
     async fn execute(
@@ -651,5 +695,35 @@ mod tests {
         assert_eq!(server.auth().unwrap().unwrap().1, "Bearer one");
         std::fs::write(&token, "two").unwrap();
         assert_eq!(server.auth().unwrap().unwrap().1, "Bearer two");
+    }
+
+    #[test]
+    fn encrypted_token_file_works_and_redacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("mcp_api_token");
+        let store = crate::secrets::SecretStore::from_key_bytes([0x5a; 32], "test");
+        store
+            .write_encrypted_atomic(
+                &token,
+                &crate::secrets::SecretStore::aad_for_token_file(&token),
+                b"secret-mcp-999",
+                0o600,
+            )
+            .unwrap();
+        let server = McpServer::new(
+            "test",
+            "https://example.com/mcp",
+            Some(token),
+            "Authorization: Bearer {token}".to_owned(),
+            Vec::new(),
+            Vec::new(),
+            "names".to_owned(),
+            None,
+        )
+        .unwrap();
+        server.set_secrets(store);
+        assert_eq!(server.auth().unwrap().unwrap().1, "Bearer secret-mcp-999");
+        let scrubbed = server.redact("upstream echoed secret-mcp-999 in body");
+        assert!(!scrubbed.contains("secret-mcp-999"), "{scrubbed}");
     }
 }

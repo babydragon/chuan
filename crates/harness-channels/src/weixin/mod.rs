@@ -47,10 +47,9 @@ pub struct Accounts {
 }
 
 impl Accounts {
-    /// 读凭据。兼容旧格式：顶层直接是一个对象时当作一条。
-    pub fn load(path: &std::path::Path) -> std::io::Result<Self> {
-        let text = std::fs::read_to_string(path)?;
-        let v: serde_json::Value = serde_json::from_str(&text)
+    /// 从内存 JSON 字节解码；兼容旧格式（顶层直接是一个对象）。
+    pub fn from_bytes(bytes: &[u8]) -> std::io::Result<Self> {
+        let v: serde_json::Value = serde_json::from_slice(bytes)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         // 有 `accounts` 键 → 新格式；否则当作旧格式的单对象。
         // （不能靠 untagged：`#[serde(default)]` 会让空对象也匹配成 Accounts）
@@ -63,13 +62,24 @@ impl Accounts {
         }
     }
 
+    pub fn to_bytes(&self) -> std::io::Result<Vec<u8>> {
+        serde_json::to_vec_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
+    /// 读凭据。兼容旧格式：顶层直接是一个对象时当作一条。
+    pub fn load(path: &std::path::Path) -> std::io::Result<Self> {
+        let bytes = std::fs::read(path)?;
+        Self::from_bytes(&bytes)
+    }
+
     /// 写凭据。**归属跟随所在目录**：`/var/lib/chuan` 属于服务账号，文件就归它，
     /// 所以用 root 跑登录也不用事后 chown。权限 0640（组可读，配合 0750 的目录）。
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(path, serde_json::to_vec_pretty(self)?)?;
+        std::fs::write(path, self.to_bytes()?)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

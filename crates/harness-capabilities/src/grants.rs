@@ -16,17 +16,20 @@ use serde::Deserialize;
 /// 无论怎么授权都看不见的路径（`[host.path]` 与临时挂载都不能覆盖）。
 ///
 /// `services.d` 里写着 `token_file` 的宿主路径，`chuan.toml` 里有完整策略；
-/// `secrets` 是 daemon 自己以 chuan 身份读的（`0440 root:chuan`），不遮等于白做 D18。
-pub const PROTECTED: [&str; 4] = [
+/// `secrets`、`oauth`、`chuan.db` 含高价值凭据或账本，不遮等于白做 D18/D22。
+pub const PROTECTED: [&str; 7] = [
     "/etc/chuan/secrets",
     "/etc/chuan/services.d",
     "/etc/chuan/commands.d",
     "/etc/chuan/chuan.toml",
+    "/etc/chuan/oauth",
+    "/var/lib/chuan/oauth",
+    "/var/lib/chuan/chuan.db",
 ];
 
 /// 永久不可见的目录（连授权表也不能放开）。`/run` 整块不挂是结构性决定：
-/// 里面有 `credentials`、`docker.sock` 之类的东西，只按需挂单个 socket。
-pub const NEVER_MOUNT: [&str; 2] = ["/run/credentials", "/run/user/0"];
+/// 里面有 `credentials`、`chuan`（含 `host.sock` 与适配器 socket）等，只按需挂单个安全路径。
+pub const NEVER_MOUNT: [&str; 3] = ["/run/credentials", "/run/user/0", "/run/chuan"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -1069,5 +1072,27 @@ argv = ["relative/path"]
         std::fs::write(&f, "[host.path\n").unwrap();
         assert!(c.current().is_locked());
         assert!(c.current().authorize_path("/usr", Mode::Ro).is_err());
+    }
+
+    #[test]
+    fn oauth_db_and_runtime_sockets_are_protected() {
+        for bad in [
+            "/etc/chuan/oauth",
+            "/etc/chuan/oauth/providers.d",
+            "/var/lib/chuan/oauth",
+            "/var/lib/chuan/oauth/demo/tokens.json",
+            "/var/lib/chuan/chuan.db",
+            "/run/chuan",
+            "/run/chuan/host.sock",
+        ] {
+            let toml = format!("[host.path]\n\"{bad}\" = {{ mode = \"ro\" }}\n");
+            let g = from_toml(&toml).unwrap();
+            assert!(g.paths_error.is_some(), "{bad} 必须被禁止写进 [host.path]");
+            let base = from_toml("[host.path]\n\"/usr\" = { mode = \"ro\" }\n").unwrap();
+            assert!(
+                base.with_ephemeral(&[bad.to_owned()]).is_err(),
+                "{bad} 必须被临时挂载拒绝"
+            );
+        }
     }
 }

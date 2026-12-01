@@ -27,13 +27,21 @@ fn prefix_ci(s: &str, pat: &str) -> Option<usize> {
 
 /// 在 `s` 位置 0 处尝试识别一种凭据形态，返回 (kind, 总字节数)。
 fn match_at(s: &str) -> Option<(&'static str, usize)> {
-    // 私钥块：整段遮掉
+    // 私钥块：整段遮掉（到 `-----END ...-----` 末尾）
     if s.starts_with("-----BEGIN") {
         if let Some(end) = s.find("PRIVATE KEY-----") {
-            let tail = &s[end + "PRIVATE KEY-----".len()..];
+            let after_begin = end + "PRIVATE KEY-----".len();
+            let tail = &s[after_begin..];
             let span = match tail.find("-----END") {
-                Some(e) => end + "PRIVATE KEY-----".len() + e + tail[e..].find("-----").map(|x| x + 5).unwrap_or(0),
-                None => end + "PRIVATE KEY-----".len(),
+                Some(e) => {
+                    let end_hdr = &tail[e + "-----END".len()..];
+                    let close = end_hdr
+                        .find("-----")
+                        .map(|x| e + "-----END".len() + x + 5)
+                        .unwrap_or(e + "-----END".len());
+                    after_begin + close
+                }
+                None => after_begin,
             };
             return Some(("private-key", span));
         }
@@ -166,8 +174,11 @@ mod tests {
     fn catches_private_key_block() {
         let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEow\nAAAA\n-----END RSA PRIVATE KEY-----";
         let out = clean(pem);
-        assert!(out.contains("[REDACTED:private-key]"), "{out}");
-        assert!(!out.contains("MIIEow"), "私钥内容不能留下: {out}");
+        assert_eq!(out, "[REDACTED:private-key]", "不能留下结尾残余: {out}");
+
+        let openssh = "prefix\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----\nsuffix";
+        let out2 = clean(openssh);
+        assert_eq!(out2, "prefix\n[REDACTED:private-key]\nsuffix", "{out2}");
     }
 
     #[test]

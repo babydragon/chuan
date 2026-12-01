@@ -121,5 +121,47 @@ async fn wrong_json_is_rejected_without_panicking() {
     assert_eq!(v["ok"], false);
     assert!(v["error"].as_str().unwrap().contains("JSON"), "{v}");
 
+    // 超大请求必须被限长拦截
+    let huge = format!("{{\"argv\":[\"{}\"]}}", "a".repeat(70 * 1024));
+    let v_huge = call(&sock, &huge).await;
+    assert_eq!(v_huge["ok"], false);
+    assert!(v_huge["error"].as_str().unwrap().contains("上限"), "{v_huge}");
+
+    task.abort();
+}
+
+#[tokio::test]
+async fn protected_path_and_parent_dir_are_rejected_even_with_broad_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("chuan.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[[host_elevated.grant]]
+argv = ["/bin/echo"]
+approval = "once"
+"#,
+    )
+    .unwrap();
+    let cfg = HostdConfig {
+        socket: dir.path().join("host.sock"),
+        config: cfg_path,
+        audit: dir.path().join("host-access.jsonl"),
+        allow_uid: unsafe { libc::getuid() },
+        allow_gid: unsafe { libc::getgid() },
+        snapshot_dir: dir.path().join("snapshots"),
+    };
+    let sock = cfg.socket.clone();
+    let task = tokio::spawn(hostd::serve(cfg));
+    wait_for_socket(&sock).await;
+
+    let v1 = call(&sock, r#"{"argv":["/bin/echo","/etc/chuan/secrets/tok"]}"#).await;
+    assert_eq!(v1["ok"], false);
+    assert!(v1["error"].as_str().unwrap().contains("受保护"), "{v1}");
+
+    let v2 = call(&sock, r#"{"argv":["/bin/echo","/tmp/../etc/passwd"]}"#).await;
+    assert_eq!(v2["ok"], false);
+    assert!(v2["error"].as_str().unwrap().contains(".."), "{v2}");
+
     task.abort();
 }

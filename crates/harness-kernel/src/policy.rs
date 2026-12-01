@@ -39,6 +39,8 @@ pub enum Domain {
     HostElevated,
     /// 宿主只读观测（L3）：`/proc`、`/sys`、`systemctl status`
     HostObserve,
+    /// 远端运维执行（如 SSH 到其他主机）
+    Remote,
 }
 
 impl Domain {
@@ -52,6 +54,7 @@ impl Domain {
             Domain::Host => "host",
             Domain::HostElevated => "host_elevated",
             Domain::HostObserve => "host_observe",
+            Domain::Remote => "remote",
         }
     }
 
@@ -97,6 +100,8 @@ pub struct ApprovalPolicy {
     pub host_elevated: Verdict,
     /// 宿主只读观测（L3）：默认放行（读 `/proc` 本身不构成越界）
     pub host_observe: Verdict,
+    /// 远端运维（SSH）：默认逐条确认
+    pub remote: Verdict,
     /// 额外要求确认的工具名：只能加严，不能放松域的 Deny
     pub extra_tools: Vec<String>,
 }
@@ -112,6 +117,7 @@ impl Default for ApprovalPolicy {
             host: Verdict::Ask,
             host_elevated: Verdict::Deny,
             host_observe: Verdict::Allow,
+            remote: Verdict::Ask,
             extra_tools: Vec::new(),
         }
     }
@@ -128,6 +134,7 @@ impl ApprovalPolicy {
             Domain::Host => self.host,
             Domain::HostElevated => self.host_elevated,
             Domain::HostObserve => self.host_observe,
+            Domain::Remote => self.remote,
         }
     }
 
@@ -296,6 +303,29 @@ mod tests {
         assert!(matches!(
             p.decide(m, "remind", Domain::SelfModify, false, false, true),
             GateDecision::Blocked { .. }
+        ));
+    }
+
+    #[test]
+    fn remote_domain_defaults_to_ask_for_owner_and_blocks_member() {
+        let p = ApprovalPolicy::default();
+        assert_eq!(p.for_domain(Domain::Remote), Verdict::Ask);
+        assert_eq!(
+            p.decide(ActorRole::Owner, "ssh", Domain::Remote, false, false, false),
+            GateDecision::Ask
+        );
+        assert_eq!(
+            p.decide(ActorRole::Owner, "ssh", Domain::Remote, true, false, false),
+            GateDecision::Allow
+        );
+        assert!(matches!(
+            p.decide(ActorRole::Member, "ssh", Domain::Remote, true, false, false),
+            GateDecision::Blocked { reason: BlockedReason::MemberCeiling, .. }
+        ));
+        let deny_p = ApprovalPolicy { remote: Verdict::Deny, ..Default::default() };
+        assert!(matches!(
+            deny_p.decide(ActorRole::Owner, "ssh", Domain::Remote, true, false, false),
+            GateDecision::Deny(_)
         ));
     }
 }

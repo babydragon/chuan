@@ -25,6 +25,25 @@ pub struct OauthManifestTool {
     dir: PathBuf,
     /// `<state>/oauth`：`output.token_file` 必须在这下面
     oauth_root: PathBuf,
+    /// `client_secret_file` 允许所在的目录白名单（默认 `<config>/secrets` 与 `<config>/oauth`）
+    secret_roots: Vec<PathBuf>,
+    /// 工作区根：用于在 `approval_hint` 里预览草稿的真实端点与权限（S2）
+    workspace: Option<PathBuf>,
+}
+
+fn default_secret_roots(providers_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(oauth_cfg) = providers_dir.parent() {
+        roots.push(oauth_cfg.to_path_buf());
+        if let Some(cfg_root) = oauth_cfg.parent() {
+            roots.push(cfg_root.join("secrets"));
+        }
+    }
+    if roots.is_empty() {
+        roots.push(PathBuf::from("/etc/chuan/secrets"));
+        roots.push(PathBuf::from("/etc/chuan/oauth"));
+    }
+    roots
 }
 
 impl OauthManifestTool {
@@ -32,9 +51,37 @@ impl OauthManifestTool {
         dir: impl Into<PathBuf>,
         oauth_root: impl Into<PathBuf>,
     ) -> std::sync::Arc<Self> {
+        let dir = dir.into();
+        let secret_roots = default_secret_roots(&dir);
         std::sync::Arc::new(Self {
-            dir: dir.into(),
+            dir,
             oauth_root: oauth_root.into(),
+            secret_roots,
+            workspace: None,
+        })
+    }
+
+    pub fn with_secret_roots(
+        self: std::sync::Arc<Self>,
+        roots: Vec<PathBuf>,
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            dir: self.dir.clone(),
+            oauth_root: self.oauth_root.clone(),
+            secret_roots: roots,
+            workspace: self.workspace.clone(),
+        })
+    }
+
+    pub fn with_workspace(
+        self: std::sync::Arc<Self>,
+        workspace: impl Into<PathBuf>,
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            dir: self.dir.clone(),
+            oauth_root: self.oauth_root.clone(),
+            secret_roots: self.secret_roots.clone(),
+            workspace: Some(workspace.into()),
         })
     }
 
@@ -118,6 +165,88 @@ impl OauthManifestTool {
         }
         out
     }
+
+    /// 读取工作区草稿并展开为审批卡摘要（S2）：让主人看得见真实端点、scope 与凭据路径。
+    fn install_hint(&self, ws: &Path, raw_path: &str, explicit_id: Option<&str>) -> String {
+        let draft = (|| -> Result<Value, String> {
+            let src = crate::tools::fs::resolve(&ws.to_string_lossy(), raw_path)
+                .map_err(|e| e.message)?;
+            let meta = std::fs::metadata(&src).map_err(|e| format!("读不到草稿：{e}"))?;
+            if meta.len() > MAX_BYTES {
+                return Err(format!("清单超过 {MAX_BYTES} 字节上限"));
+            }
+            let text = std::fs::read_to_string(&src).map_err(|e| format!("读不到草稿：{e}"))?;
+            validate_with_roots(&text, &self.oauth_root, &self.secret_roots, Some(&self.dir))
+        })();
+        match draft {
+            Err(e) => format!(
+                "安装 OAuth provider 清单（草稿 {raw_path}）\n⚠️ 清单校验不通过（执行会失败）：{e}"
+            ),
+            Ok(v) => {
+                let id = v.get("id").and_then(Value::as_str).unwrap_or("?");
+                let kind = v.get("kind").and_then(Value::as_str).unwrap_or("?");
+                let dest = self.path_of(id);
+                let state = if dest.exists() {
+                    "覆盖已有清单（先备份）"
+                } else {
+                    "新增清单"
+                };
+                let mut lines = vec![format!(
+                    "安装 OAuth provider 清单 `{id}`（{kind}）→ {}；{state}",
+                    dest.display()
+                )];
+                if let Some(want) = explicit_id {
+                    if want != id {
+                        lines.push(format!("⚠️ 参数 id=`{want}` 与清单 id=`{id}` 不一致（执行会失败）"));
+                    }
+                }
+                if let Some(u) = v.get("discovery").and_then(Value::as_str) {
+                    lines.push(format!("发现地址：{u}"));
+                }
+                if let Some(u) = v.get("resource").and_then(Value::as_str) {
+                    lines.push(format!("资源地址：{u}"));
+                }
+                if let Some(u) = v.get("authorize").and_then(|a| a.get("url")).and_then(Value::as_str) {
+                    lines.push(format!("授权端点：{u}"));
+                }
+                if let Some(u) = v.get("token").and_then(|t| t.get("url")).and_then(Value::as_str) {
+                    lines.push(format!("令牌端点：{u}"));
+                }
+                if v.get("allow_private").and_then(Value::as_bool) == Some(true) {
+                    lines.push("⚠️ allow_private = true（允许 http:// 非加密端点）".into());
+                }
+                let scopes = v
+                    .get("authorize")
+                    .and_then(|a| a.get("scopes"))
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "（未声明）".into());
+                lines.push(format!("权限范围（scopes）：{scopes}"));
+                let cb = v
+                    .get("callback")
+                    .and_then(|c| c.get("mode"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("manual");
+                lines.push(format!("回调模式：{cb}"));
+                if let Some(sf) = v
+                    .get("client")
+                    .and_then(|c| c.get("client_secret_file"))
+                    .and_then(Value::as_str)
+                {
+                    lines.push(format!("客户端密钥文件：{sf}"));
+                }
+                if let Some(tf) = v
+                    .get("output")
+                    .and_then(|o| o.get("token_file"))
+                    .and_then(Value::as_str)
+                {
+                    lines.push(format!("令牌落盘：{tf}"));
+                }
+                lines.join("\n")
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -182,6 +311,12 @@ impl Tool for OauthManifestTool {
         let id = args.get("id").and_then(Value::as_str).unwrap_or("（按清单里的 id）");
         Some(match action {
             "install" => {
+                if let (Some(ws), Some(raw)) = (
+                    &self.workspace,
+                    args.get("path").and_then(Value::as_str),
+                ) {
+                    return Some(self.install_hint(ws, raw, args.get("id").and_then(Value::as_str)));
+                }
                 let dest = if id.starts_with("（") {
                     format!("{}/<id>.toml", self.dir.display())
                 } else {
@@ -249,7 +384,7 @@ impl Tool for OauthManifestTool {
                 let text = std::fs::read_to_string(&src).map_err(|e| {
                     ToolError::new(ErrorCode::NotFound, format!("读不到草稿：{e}"), false)
                 })?;
-                let value = validate(&text, &self.oauth_root)
+                let value = validate_with_roots(&text, &self.oauth_root, &self.secret_roots, Some(&self.dir))
                     .map_err(|e| ToolError::new(ErrorCode::InvalidArgs, e, false))?;
                 let id = value
                     .get("id")
@@ -369,10 +504,89 @@ fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
 }
 
-/// 清单校验：拦住"看着像配置、实际会把密钥写进文件"和明显无效的字段。
+/// 解析并规范化一条路径（处理目标尚不存在的情况：canonicalize 最深已存在祖先后再拼接剩余分量）。
+fn resolve_existing_prefix(p: &Path) -> Result<PathBuf, String> {
+    let mut cur = p.to_path_buf();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    while !cur.exists() {
+        let Some(name) = cur.file_name().map(|s| s.to_owned()) else {
+            break;
+        };
+        suffix.push(name);
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => cur = parent.to_path_buf(),
+            _ => break,
+        }
+    }
+    let mut base = std::fs::canonicalize(&cur).unwrap_or(cur);
+    for part in suffix.into_iter().rev() {
+        base.push(part);
+    }
+    Ok(base)
+}
+
+/// 校验 `client_secret_file`：必须在受控 secrets/oauth 目录内，禁 `..` 与软链逃逸（S3）。
+pub fn check_secret_file(
+    raw: &str,
+    secret_roots: &[PathBuf],
+    providers_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err("client_secret_file 不能为空或包含 NUL".into());
+    }
+    if raw.split('/').any(|s| s == "..") || raw.contains("..") {
+        return Err("client_secret_file 不允许包含 ..".into());
+    }
+    let p = Path::new(raw);
+    if !p.is_absolute() {
+        return Err(format!("client_secret_file 必须是绝对路径：{raw}"));
+    }
+    crate::grants::ensure_no_symlink_components(p)?;
+    let canon = resolve_existing_prefix(p)?;
+    if let Some(pd) = providers_dir {
+        let pd_canon = resolve_existing_prefix(pd)?;
+        if canon.starts_with(&pd_canon) {
+            return Err("client_secret_file 不能放在 providers.d 清单目录内".into());
+        }
+    }
+    let allowed = secret_roots.iter().any(|r| {
+        resolve_existing_prefix(r)
+            .map(|rc| canon.starts_with(&rc))
+            .unwrap_or(false)
+    });
+    if !allowed {
+        let list: Vec<String> = secret_roots.iter().map(|r| r.display().to_string()).collect();
+        return Err(format!(
+            "client_secret_file 只能放在 {} 下（收到 {raw}）",
+            if list.is_empty() { "受控密钥目录".to_owned() } else { list.join(" 或 ") }
+        ));
+    }
+    if crate::secrets::is_reserved_secret_path(&canon) {
+        return Err(format!(
+            "client_secret_file 不能指向主密钥、引导凭据、备份或 SSH 私钥：{raw}"
+        ));
+    }
+    Ok(canon)
+}
+
+/// 清单校验：拦住"看着像配置、实际会把密钥写进文件"、任意程序执行与越界文件读取。
 ///
 /// 只做**结构**校验；endpoint 是否与 discovery 一致属于运行期的事（helper 会报）。
 pub fn validate(text: &str, oauth_root: &Path) -> Result<Value, String> {
+    validate_with_roots(
+        text,
+        oauth_root,
+        &[PathBuf::from("/etc/chuan/secrets"), PathBuf::from("/etc/chuan/oauth")],
+        None,
+    )
+}
+
+pub fn validate_with_roots(
+    text: &str,
+    oauth_root: &Path,
+    secret_roots: &[PathBuf],
+    providers_dir: Option<&Path>,
+) -> Result<Value, String> {
     let value = read_manifest_text(text)?;
     let obj = value
         .as_object()
@@ -428,6 +642,32 @@ pub fn validate(text: &str, oauth_root: &Path) -> Result<Value, String> {
             return Err(format!("[client] mode 只能是 dcr / static（收到 {mode}）"));
         }
     }
+    if let Some(sf) = obj
+        .get("client")
+        .and_then(|c| c.get("client_secret_file"))
+        .and_then(Value::as_str)
+    {
+        check_secret_file(sf, secret_roots, providers_dir)?;
+    }
+
+    if obj
+        .get("callback")
+        .and_then(|c| c.get("opentunnel_bin"))
+        .is_some()
+    {
+        return Err(
+            "清单里不允许指定 callback.opentunnel_bin：可执行文件路径只能由服务端配置决定".into(),
+        );
+    }
+    if let Some(prof) = obj
+        .get("callback")
+        .and_then(|c| c.get("opentunnel_profile"))
+        .and_then(Value::as_str)
+    {
+        if !valid_id(prof) {
+            return Err(format!("[callback] opentunnel_profile 不合法：{prof}"));
+        }
+    }
 
     let mode = obj
         .get("callback")
@@ -451,9 +691,10 @@ pub fn validate(text: &str, oauth_root: &Path) -> Result<Value, String> {
         .and_then(Value::as_str);
     if let Some(t) = token_file {
         let p = Path::new(t);
-        if !p.is_absolute() || t.contains("..") {
+        if !p.is_absolute() || t.contains("..") || t.contains('\0') {
             return Err("output.token_file 必须是绝对路径且不含 ..".into());
         }
+        crate::grants::ensure_no_symlink_components(p)?;
         if !p.starts_with(oauth_root) {
             return Err(format!(
                 "output.token_file 必须写在 {} 下（helper 的状态目录），收到 {t}",
@@ -582,5 +823,113 @@ token_file = "/var/lib/chuan/oauth/demo/access_token"
     fn rejects_bad_id() {
         let bad = GOOD.replace("id = \"demo\"", "id = \"Demo/../x\"");
         assert!(validate(&bad, &root()).is_err());
+    }
+
+    #[test]
+    fn rejects_opentunnel_bin_and_outside_client_secret_file() {
+        let bad_bin = GOOD.replace(
+            "[callback]\nmode = \"opentunnel\"",
+            "[callback]\nmode = \"opentunnel\"\nopentunnel_bin = \"/bin/sh\"",
+        );
+        let e = validate(&bad_bin, &root()).unwrap_err();
+        assert!(e.contains("opentunnel_bin"), "{e}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = dir.path().join("secrets");
+        std::fs::create_dir_all(&secrets).unwrap();
+        let outside = dir.path().join("other.secret");
+        std::fs::write(&outside, "x").unwrap();
+
+        let bad_secret = GOOD.replace(
+            "[client]\nmode = \"dcr\"",
+            &format!("[client]\nmode = \"static\"\nclient_secret_file = \"{}\"", outside.display()),
+        );
+        let e = validate_with_roots(&bad_secret, &root(), &[secrets.clone()], None).unwrap_err();
+        assert!(e.contains("只能放在"), "{e}");
+
+        // 软链逃逸也必须被拒
+        let link = secrets.join("link.secret");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let bad_link = GOOD.replace(
+            "[client]\nmode = \"dcr\"",
+            &format!("[client]\nmode = \"static\"\nclient_secret_file = \"{}\"", link.display()),
+        );
+        let e = validate_with_roots(&bad_link, &root(), &[secrets.clone()], None).unwrap_err();
+        assert!(e.contains("符号链接"), "{e}");
+
+        // 在允许的 secrets 目录内应放行
+        let good_file = secrets.join("demo.secret");
+        std::fs::write(&good_file, "s").unwrap();
+        let ok_manifest = GOOD.replace(
+            "[client]\nmode = \"dcr\"",
+            &format!("[client]\nmode = \"static\"\nclient_secret_file = \"{}\"", good_file.display()),
+        );
+        assert!(validate_with_roots(&ok_manifest, &root(), &[secrets.clone()], None).is_ok());
+
+        // 保留路径（chuan_master / weixin.json / *.cred / ssh/）即便落在 secrets 下也必须拒绝
+        std::fs::create_dir_all(secrets.join("ssh")).unwrap();
+        for name in ["chuan_master", "weixin.json", "foo.cred", "ssh/vps"] {
+            let reserved = secrets.join(name);
+            std::fs::write(&reserved, "r").unwrap();
+            let err = check_secret_file(
+                &reserved.to_string_lossy(),
+                std::slice::from_ref(&secrets),
+                None,
+            )
+            .unwrap_err();
+            assert!(err.contains("不能指向主密钥"), "{name}: {err}");
+        }
+    }
+
+    #[test]
+    fn approval_hint_surfaces_endpoints_scopes_and_secret_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let secrets = dir.path().join("secrets");
+        let providers = dir.path().join("oauth/providers.d");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&secrets).unwrap();
+        std::fs::create_dir_all(&providers).unwrap();
+        let sec = secrets.join("demo.secret");
+        std::fs::write(&sec, "sec").unwrap();
+
+        let manifest = format!(
+            r#"
+schema = 1
+id = "demo"
+kind = "oauth2"
+
+[client]
+mode = "static"
+client_id = "cid"
+client_secret_file = "{}"
+
+[authorize]
+url = "https://auth.example.com/authorize"
+scopes = ["read", "write"]
+
+[token]
+url = "https://auth.example.com/token"
+
+[callback]
+mode = "manual"
+
+[output]
+token_file = "/var/lib/chuan/oauth/demo/access_token"
+"#,
+            sec.display()
+        );
+        std::fs::write(ws.join("demo.toml"), manifest).unwrap();
+        let tool = OauthManifestTool::new(&providers, "/var/lib/chuan/oauth")
+            .with_secret_roots(vec![secrets])
+            .with_workspace(&ws);
+        let hint = tool
+            .approval_hint(&json!({"action": "install", "path": "/ws/demo.toml"}))
+            .unwrap();
+        assert!(hint.contains("https://auth.example.com/authorize"), "{hint}");
+        assert!(hint.contains("https://auth.example.com/token"), "{hint}");
+        assert!(hint.contains("read write"), "{hint}");
+        assert!(hint.contains(&sec.display().to_string()), "{hint}");
+        assert!(hint.contains("/var/lib/chuan/oauth/demo/access_token"), "{hint}");
     }
 }

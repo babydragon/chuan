@@ -64,6 +64,8 @@ pub struct Service {
     /// 技能可设置的请求头及取值白名单（名字不区分大小写，取值精确匹配）。
     /// 鉴权头不在这里——它由 `header` 模板在宿主侧注入，调用方永远设不了。
     pub header_allow: BTreeMap<String, Vec<String>>,
+    /// 统一凭据信封加解密句柄（默认明文兼容）。
+    pub secrets: crate::secrets::SecretStore,
 }
 
 /// 一条"跳到这个主机时补这些头"的规则。
@@ -93,6 +95,7 @@ impl Default for Service {
             allow_methods: Vec::new(),
             allow_paths: Vec::new(),
             header_allow: BTreeMap::new(),
+            secrets: crate::secrets::SecretStore::plaintext_only(),
         }
     }
 }
@@ -163,7 +166,7 @@ impl Service {
 
     fn secret_file(&self) -> Result<Option<crate::auth::SecretFile>, String> {
         match &self.token_file {
-            Some(f) => crate::auth::SecretFile::load(f).map(Some),
+            Some(f) => crate::auth::SecretFile::load_with(f, &self.secrets).map(Some),
             None => Ok(None),
         }
     }
@@ -229,6 +232,7 @@ pub struct HttpServiceTool {
     /// 两者必须分开——`reqwest` 的 `.timeout()` 覆盖建连到读完响应体的全过程。
     transfer_client: reqwest::Client,
     log: PathBuf,
+    secrets: std::sync::RwLock<crate::secrets::SecretStore>,
 }
 
 /// 两个 client 的超时策略。
@@ -373,7 +377,15 @@ impl HttpServiceTool {
             client,
             transfer_client,
             log: log.into(),
+            secrets: std::sync::RwLock::new(crate::secrets::SecretStore::plaintext_only()),
         }))
+    }
+
+    pub fn set_secrets(&self, secrets: crate::secrets::SecretStore) {
+        *self.secrets.write().unwrap() = secrets.clone();
+        for svc in self.services.write().unwrap().values_mut() {
+            svc.secrets = secrets.clone();
+        }
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -625,7 +637,10 @@ impl HttpServiceTool {
     }
 
     /// 运行时注册（`service` 工具用）。同名覆盖。
-    pub fn upsert(&self, svc: Service) {
+    pub fn upsert(&self, mut svc: Service) {
+        if !svc.secrets.has_key() {
+            svc.secrets = self.secrets.read().unwrap().clone();
+        }
         self.services.write().unwrap().insert(svc.name.clone(), svc);
     }
 

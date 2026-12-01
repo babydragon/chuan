@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
+use harness_capabilities::SecretStore;
 use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -19,6 +20,9 @@ const DEFAULT_MANIFEST: &str =
     include_str!("../../../adapters/oauth-mcp/providers.d/cloudflare-mcp.toml");
 const UA: &str = "chuan-oauth/0.1";
 const PENDING_TTL: i64 = 600;
+const MAX_MCP_BODY: usize = 256 * 1024;
+const MAX_SECRET_BYTES: u64 = 64 * 1024;
+const DEFAULT_OPENTUNNEL_BIN: &str = "/usr/local/lib/chuan/opentunnel/opentunnel";
 
 #[derive(Clone, Debug, Deserialize)]
 struct Manifest {
@@ -138,7 +142,37 @@ struct Ctx {
     manifest: Manifest,
     dir: PathBuf,
     token_file: Option<PathBuf>,
+    secret_roots: Vec<PathBuf>,
+    providers_dir: Option<PathBuf>,
+    secrets: SecretStore,
     client: reqwest::Client,
+}
+
+fn valid_provider_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && !id.starts_with(['.', '-', '_'])
+        && !id.contains("..")
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
+}
+
+fn secret_roots_for(providers_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(oauth_cfg) = providers_dir.parent() {
+        roots.push(oauth_cfg.to_path_buf());
+        if let Some(cfg_root) = oauth_cfg.parent() {
+            roots.push(cfg_root.join("secrets"));
+        }
+    }
+    for std_dir in ["/etc/chuan/secrets", "/etc/chuan/oauth"] {
+        let p = PathBuf::from(std_dir);
+        if !roots.contains(&p) {
+            roots.push(p);
+        }
+    }
+    roots
 }
 
 fn now() -> i64 {
@@ -174,21 +208,64 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_str(&s).ok()
 }
 
-fn write_json(path: &Path, v: &Value) -> Result<(), String> {
+fn read_secret_json(secrets: &SecretStore, path: &Path, aad: &str) -> Result<Option<Value>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = secrets.read_bytes(path, aad)?;
+    let v: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("解析 {} 失败：{e}", path.display()))?;
+    Ok(Some(v))
+}
+
+fn write_secret_json(secrets: &SecretStore, path: &Path, aad: &str, v: &Value) -> Result<(), String> {
+    let text = serde_json::to_vec_pretty(v).map_err(|e| e.to_string())?;
+    secrets.write_atomic(path, aad, &text, 0o600, true)
+}
+
+fn write_secret_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("创建 {} 失败：{e}", parent.display()))?;
     }
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    let text = serde_json::to_vec_pretty(v).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, text).map_err(|e| format!("写 {} 失败：{e}", tmp.display()))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    std::fs::rename(&tmp, path).map_err(|e| format!("替换 {} 失败：{e}", path.display()))?;
+    let write_res = (|| -> Result<(), String> {
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|e| format!("创建 {} 失败：{e}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        f.write_all(bytes)
+            .map_err(|e| format!("写 {} 失败：{e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("落盘 {} 失败：{e}", tmp.display()))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("替换 {} 失败：{e}", path.display())
+    })?;
     Ok(())
+}
+
+fn write_json(path: &Path, v: &Value) -> Result<(), String> {
+    let text = serde_json::to_vec_pretty(v).map_err(|e| e.to_string())?;
+    write_secret_atomic(path, &text)
 }
 
 fn read_manifest(path: &Path) -> Result<Manifest, String> {
@@ -197,13 +274,17 @@ fn read_manifest(path: &Path) -> Result<Manifest, String> {
     toml::from_str(&text).map_err(|e| format!("解析 {} 失败：{e}", path.display()))
 }
 
-fn manifest_errors(m: &Manifest) -> Vec<String> {
+fn manifest_errors(
+    m: &Manifest,
+    secret_roots: &[PathBuf],
+    providers_dir: Option<&Path>,
+) -> Vec<String> {
     let mut e = Vec::new();
     if m.schema != 1 {
         e.push("schema 必须是 1".into());
     }
-    if m.id.trim().is_empty() {
-        e.push("缺少 id".into());
+    if !valid_provider_id(&m.id) {
+        e.push("id 不合法（小写字母/数字/-/_/.，≤64，不能含 ..）".into());
     }
     if m.kind != "oauth2" && m.kind != "mcp" {
         e.push("kind 必须是 oauth2 或 mcp".into());
@@ -215,8 +296,25 @@ fn manifest_errors(m: &Manifest) -> Vec<String> {
     if mode == "static" && m.client.client_id.is_none() {
         e.push("static client 需要 client_id".into());
     }
+    if let Some(sf) = &m.client.client_secret_file {
+        if let Err(err) = harness_capabilities::oauth_provider::check_secret_file(
+            sf,
+            secret_roots,
+            providers_dir,
+        ) {
+            e.push(err);
+        }
+    }
     if matches!(m.client.pkce.as_deref(), Some(x) if x != "S256" && x != "none") {
         e.push("pkce 只支持 S256 或 none".into());
+    }
+    if m.callback.opentunnel_bin.is_some() {
+        e.push("清单不允许指定 callback.opentunnel_bin（可执行文件路径只能由服务端配置）".into());
+    }
+    if let Some(prof) = &m.callback.opentunnel_profile {
+        if !valid_provider_id(prof) {
+            e.push("callback.opentunnel_profile 不合法".into());
+        }
     }
     if m.kind == "oauth2" {
         if !m
@@ -392,18 +490,19 @@ async fn discover(client: &reqwest::Client, m: &Manifest) -> Result<Discovered, 
 }
 
 fn spawn_opentunnel_callback(ctx: Ctx) -> Result<(), String> {
-    let bin = ctx
-        .manifest
-        .callback
-        .opentunnel_bin
-        .clone()
-        .unwrap_or_else(|| "/usr/local/lib/chuan/opentunnel/opentunnel".into());
+    let bin = std::env::var("CHUAN_OPENTUNNEL_BIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_OPENTUNNEL_BIN.into());
     let profile = ctx
         .manifest
         .callback
         .opentunnel_profile
         .clone()
         .unwrap_or_else(|| "chuan".into());
+    if !valid_provider_id(&profile) {
+        return Err(format!("opentunnel_profile 不合法：{profile}"));
+    }
     let port = ctx.manifest.callback.port;
     let path = ctx.manifest.callback.path.clone();
     let mut child = Command::new(&bin)
@@ -459,7 +558,7 @@ fn spawn_opentunnel_callback(ctx: Ctx) -> Result<(), String> {
                         continue;
                     }
                     let full = format!("http://127.0.0.1:{port}{url}");
-                    let result = rt.block_on(ctx.finish(&full));
+                    let result = rt.block_on(ctx.finish(&full, true));
                     let body = match &result {
                         Ok(_) => "授权完成，可以回到聊天了。",
                         Err(_) => "授权失败，请回到聊天查看状态。",
@@ -504,7 +603,13 @@ impl Ctx {
         provider: String,
         manifest: Manifest,
         token_file: Option<PathBuf>,
+        secret_roots: Vec<PathBuf>,
+        providers_dir: Option<PathBuf>,
+        secrets: SecretStore,
     ) -> Result<Self, String> {
+        if !valid_provider_id(&provider) {
+            return Err(format!("provider id 不合法：{provider}"));
+        }
         let dir = base.join(&provider);
         std::fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败：{e}", dir.display()))?;
         #[cfg(unix)]
@@ -523,6 +628,9 @@ impl Ctx {
             manifest,
             dir,
             token_file,
+            secret_roots,
+            providers_dir,
+            secrets,
             client,
         })
     }
@@ -546,16 +654,27 @@ impl Ctx {
         read_json(&self.dir.join("client.json"))
     }
 
-    fn client_secret(&self) -> Option<String> {
-        let path = self.manifest.client.client_secret_file.as_deref()?;
-        std::fs::read_to_string(path)
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
+    fn client_secret(&self) -> Result<Option<String>, String> {
+        let Some(path) = self.manifest.client.client_secret_file.as_deref() else {
+            return Ok(None);
+        };
+        let checked = harness_capabilities::oauth_provider::check_secret_file(
+            path,
+            &self.secret_roots,
+            self.providers_dir.as_deref(),
+        )?;
+        let meta = std::fs::metadata(&checked)
+            .map_err(|e| format!("读取 client_secret_file 失败：{e}"))?;
+        if meta.len() > MAX_SECRET_BYTES {
+            return Err(format!("client_secret_file 超过 {MAX_SECRET_BYTES} 字节上限"));
+        }
+        let raw = self.secrets.read_token_file(&checked)?;
+        let trimmed = raw.trim().to_owned();
+        Ok((!trimmed.is_empty()).then_some(trimmed))
     }
 
-    fn add_client_auth(&self, form: &mut Vec<(&str, String)>) {
-        if let Some(secret) = self.client_secret() {
+    fn add_client_auth(&self, form: &mut Vec<(&str, String)>) -> Result<(), String> {
+        if let Some(secret) = self.client_secret()? {
             let mode = self
                 .manifest
                 .client
@@ -566,6 +685,7 @@ impl Ctx {
                 form.push(("client_secret", secret));
             }
         }
+        Ok(())
     }
 
     async fn ensure_client(&self, d: &Discovered) -> Result<Value, String> {
@@ -667,7 +787,12 @@ impl Ctx {
             "scope": self.manifest.authorize.scopes.join(" "),
             "created_at": now(),
         });
-        write_json(&self.dir.join("pending.json"), &pending)?;
+        write_secret_json(
+            &self.secrets,
+            &self.dir.join("pending.json"),
+            &SecretStore::aad_oauth_pending(&self.provider),
+            &pending,
+        )?;
         if self.manifest.callback.mode == "opentunnel" {
             spawn_opentunnel_callback(self.clone())?;
         }
@@ -690,9 +815,13 @@ impl Ctx {
         Ok(format!("{}?{}", d.authorize, qs.finish()))
     }
 
-    async fn finish(&self, pasted: &str) -> Result<Value, String> {
-        let pending =
-            read_json(&self.dir.join("pending.json")).ok_or("没有待完成的授权；先 begin")?;
+    async fn finish(&self, pasted: &str, require_state: bool) -> Result<Value, String> {
+        let pending = read_secret_json(
+            &self.secrets,
+            &self.dir.join("pending.json"),
+            &SecretStore::aad_oauth_pending(&self.provider),
+        )?
+        .ok_or("没有待完成的授权；先 begin")?;
         let created = pending
             .get("created_at")
             .and_then(Value::as_i64)
@@ -701,7 +830,8 @@ impl Ctx {
             let _ = std::fs::remove_file(self.dir.join("pending.json"));
             return Err("授权已超过 10 分钟，重新 begin".into());
         }
-        let (code, state) = if pasted.contains("code=") {
+        let is_url = pasted.contains("code=");
+        let (code, state) = if is_url {
             let q = url::Url::parse(pasted).map_err(|e| format!("URL 不合法：{e}"))?;
             let mut code = String::new();
             let mut state = String::new();
@@ -719,9 +849,14 @@ impl Ctx {
         if code.is_empty() {
             return Err("URL 里没有 code".into());
         }
-        if !state.is_empty() && pending.get("state").and_then(Value::as_str) != Some(state.as_str())
-        {
-            return Err("state 不匹配".into());
+        let expected_state = pending
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if require_state || is_url || !state.is_empty() {
+            if state.is_empty() || expected_state.is_empty() || !token_eq(expected_state, &state) {
+                return Err("state 缺失或不匹配".into());
+            }
         }
         let token_endpoint = pending
             .get("token_endpoint")
@@ -754,7 +889,7 @@ impl Ctx {
         if let Some(r) = pending.get("resource").and_then(Value::as_str) {
             form.push(("resource", r.to_owned()));
         }
-        self.add_client_auth(&mut form);
+        self.add_client_auth(&mut form)?;
         let tok = http_json(&self.client, &token_endpoint, Some(&form)).await?;
         if tok.get("access_token").and_then(Value::as_str).is_none() {
             return Err("token 响应没有 access_token".into());
@@ -793,7 +928,12 @@ impl Ctx {
             "client_id": client_id,
             "resource": self.manifest.resource,
         });
-        write_json(&self.dir.join("tokens.json"), &stored)?;
+        write_secret_json(
+            &self.secrets,
+            &self.dir.join("tokens.json"),
+            &SecretStore::aad_oauth_tokens(&self.provider),
+            &stored,
+        )?;
         let access = self
             .token_file
             .clone()
@@ -805,21 +945,23 @@ impl Ctx {
                     .map(PathBuf::from)
             })
             .unwrap_or_else(|| self.dir.join("access_token"));
-        if let Some(parent) = access.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        std::fs::write(&access, tok["access_token"].as_str().unwrap_or(""))
-            .map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&access, std::fs::Permissions::from_mode(0o600));
-        }
+        self.secrets.write_atomic(
+            &access,
+            &SecretStore::aad_for_token_file(&access),
+            tok["access_token"].as_str().unwrap_or("").as_bytes(),
+            0o600,
+            true,
+        )?;
         Ok(())
     }
 
     async fn refresh(&self) -> Result<Value, String> {
-        let tokens = read_json(&self.dir.join("tokens.json")).ok_or("没有 token")?;
+        let tokens = read_secret_json(
+            &self.secrets,
+            &self.dir.join("tokens.json"),
+            &SecretStore::aad_oauth_tokens(&self.provider),
+        )?
+        .ok_or("没有 token")?;
         let rt = tokens
             .get("refresh_token")
             .and_then(Value::as_str)
@@ -840,7 +982,7 @@ impl Ctx {
         if let Some(r) = tokens.get("resource").and_then(Value::as_str) {
             form.push(("resource", r.to_owned()));
         }
-        self.add_client_auth(&mut form);
+        self.add_client_auth(&mut form)?;
         let tok = http_json(&self.client, &token_endpoint, Some(&form)).await?;
         if tok.get("access_token").and_then(Value::as_str).is_none() {
             return Err("刷新响应没有 access_token".into());
@@ -860,8 +1002,14 @@ impl Ctx {
 }
 
 fn status(ctx: &Ctx) -> Value {
-    let Some(t) = read_json(&ctx.dir.join("tokens.json")) else {
-        return json!({"state":"disconnected","provider":ctx.provider});
+    let t = match read_secret_json(
+        &ctx.secrets,
+        &ctx.dir.join("tokens.json"),
+        &SecretStore::aad_oauth_tokens(&ctx.provider),
+    ) {
+        Ok(Some(v)) => v,
+        Ok(None) => return json!({"state":"disconnected","provider":ctx.provider}),
+        Err(e) => return json!({"state":"error","provider":ctx.provider,"error":e}),
     };
     let left = t.get("expires_at").and_then(Value::as_i64).unwrap_or(0) - now();
     json!({
@@ -920,23 +1068,22 @@ fn token_eq(a: &str, b: &str) -> bool {
     x == 0
 }
 
-fn ensure_token_file(path: &Path) -> Result<String, String> {
-    if let Ok(s) = std::fs::read_to_string(path) {
-        let s = s.trim().to_owned();
-        if !s.is_empty() {
-            return Ok(s);
+fn ensure_token_file(path: &Path, secrets: &SecretStore) -> Result<String, String> {
+    if path.exists() {
+        let s = secrets.read_token_file(path)?.trim().to_owned();
+        if s.is_empty() {
+            return Err(format!("token 文件 {} 为空", path.display()));
         }
+        return Ok(s);
     }
     let s = random_b64(32);
-    if let Some(p) = path.parent() {
-        std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(path, &s).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
+    secrets.write_atomic(
+        path,
+        &SecretStore::aad_for_token_file(path),
+        s.as_bytes(),
+        0o600,
+        true,
+    )?;
     Ok(s)
 }
 
@@ -1005,7 +1152,7 @@ fn provider_ids(providers: &Path) -> Vec<String> {
 }
 
 /// 后台刷新线程：只在 `serve` 里起（一次性命令退出后线程会跟着死）。
-fn spawn_refresher(base: PathBuf, providers: PathBuf) {
+fn spawn_refresher(base: PathBuf, providers: PathBuf, secrets: SecretStore) {
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1026,11 +1173,28 @@ fn spawn_refresher(base: PathBuf, providers: PathBuf) {
                 if !manifest.token.refresh {
                     continue;
                 }
-                let Ok(ctx) = Ctx::new(base.clone(), id.clone(), manifest, None) else {
+                let Ok(ctx) = Ctx::new(
+                    base.clone(),
+                    id.clone(),
+                    manifest,
+                    None,
+                    secret_roots_for(&providers),
+                    Some(providers.clone()),
+                    secrets.clone(),
+                ) else {
                     continue;
                 };
-                let Some(tokens) = read_json(&ctx.dir.join("tokens.json")) else {
-                    continue;
+                let tokens = match read_secret_json(
+                    &ctx.secrets,
+                    &ctx.dir.join("tokens.json"),
+                    &SecretStore::aad_oauth_tokens(&ctx.provider),
+                ) {
+                    Ok(Some(t)) => t,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        eprintln!("oauth-mcp: 读取 {id} token 失败：{e}");
+                        continue;
+                    }
                 };
                 if tokens
                     .get("refresh_token")
@@ -1070,6 +1234,7 @@ fn mcp_dispatch(
     method: &str,
     params: &Value,
     allow_revoke: bool,
+    secrets: &SecretStore,
 ) -> Result<Value, String> {
     match method {
         "initialize" => Ok(json!({
@@ -1096,11 +1261,22 @@ fn mcp_dispatch(
                 .get("provider")
                 .and_then(Value::as_str)
                 .unwrap_or(provider);
+            if !valid_provider_id(p) {
+                return Err(format!("provider id 不合法：{p}"));
+            }
             let manifest = match manifest_for(providers, p, None) {
                 Ok(m) => m,
                 Err(e) => return Err(e),
             };
-            let ctx = Ctx::new(base.to_path_buf(), p.to_owned(), manifest, None)?;
+            let ctx = Ctx::new(
+                base.to_path_buf(),
+                p.to_owned(),
+                manifest,
+                None,
+                secret_roots_for(providers),
+                Some(providers.to_path_buf()),
+                secrets.clone(),
+            )?;
             let data = match name {
                 "auth_begin" => {
                     if ctx.manifest.callback.mode == "opentunnel"
@@ -1167,8 +1343,9 @@ fn serve(
     port: u16,
     token_path: &Path,
     allow_revoke: bool,
+    secrets: SecretStore,
 ) -> Result<(), String> {
-    let token = ensure_token_file(token_path)?;
+    let token = ensure_token_file(token_path, &secrets)?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1178,13 +1355,18 @@ fn serve(
     eprintln!("oauth-mcp listening on http://{host}:{port}/mcp");
     eprintln!("local token file: {}", token_path.display());
     eprintln!("providers dir: {}", providers.display());
-    spawn_refresher(base.clone(), providers.clone());
+    match secrets.fingerprint() {
+        Some(fp) => eprintln!("secrets: CHUAN_SEC_V1 (fingerprint={fp})"),
+        None => eprintln!("secrets: plaintext-compat (未加载 chuan_master)"),
+    }
+    spawn_refresher(base.clone(), providers.clone(), secrets.clone());
+    let expected_auth = format!("Bearer {token}");
     for mut req in server.incoming_requests() {
         let authorized = req
             .headers()
             .iter()
             .find(|h| h.field.equiv("Authorization"))
-            .map(|h| h.value.as_str() == format!("Bearer {token}"))
+            .map(|h| token_eq(h.value.as_str(), &expected_auth))
             .unwrap_or(false);
         if !authorized {
             let _ = req.respond(tiny_http::Response::empty(401));
@@ -1194,11 +1376,24 @@ fn serve(
             let _ = req.respond(tiny_http::Response::empty(404));
             continue;
         }
-        let mut body = String::new();
-        if req.as_reader().read_to_string(&mut body).is_err() {
+        let mut raw = Vec::new();
+        if req
+            .as_reader()
+            .take((MAX_MCP_BODY + 1) as u64)
+            .read_to_end(&mut raw)
+            .is_err()
+        {
             let _ = req.respond(http_response(400, json!({"error":"read body"})));
             continue;
         }
+        if raw.len() > MAX_MCP_BODY {
+            let _ = req.respond(http_response(413, json!({"error":"body too large"})));
+            continue;
+        }
+        let Ok(body) = String::from_utf8(raw) else {
+            let _ = req.respond(http_response(400, json!({"error":"invalid utf8"})));
+            continue;
+        };
         let msg: Value = match serde_json::from_str(&body) {
             Ok(v) => v,
             Err(_) => {
@@ -1220,6 +1415,7 @@ fn serve(
             method,
             msg.get("params").unwrap_or(&Value::Null),
             allow_revoke,
+            &secrets,
         ) {
             Ok(result) => {
                 let _ = req.respond(http_response(
@@ -1241,7 +1437,7 @@ fn serve(
 fn usage() -> String {
     "用法：chuan oauth-mcp <manifest validate|plan <file> | begin|finish|status|refresh | serve> \
      [--provider ID] [--dir DIR] [--providers-dir DIR] [--manifest FILE] [--token-file FILE] \
-     [--host 127.0.0.1] [--port 8790] [--allow-revoke]"
+     [--master-key FILE] [--host 127.0.0.1] [--port 8790] [--allow-revoke]"
         .into()
 }
 
@@ -1251,6 +1447,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     let mut providers_dir: Option<PathBuf> = None;
     let mut manifest_path: Option<PathBuf> = None;
     let mut token_file: Option<PathBuf> = None;
+    let mut master_key: Option<PathBuf> = None;
     let mut host = "127.0.0.1".to_owned();
     let mut port: u16 = 8790;
     let mut allow_revoke = false;
@@ -1280,6 +1477,10 @@ pub async fn run(args: &[String]) -> Result<(), String> {
                 i += 1;
                 token_file = Some(PathBuf::from(args.get(i).ok_or("--token-file 需要参数")?));
             }
+            "--master-key" => {
+                i += 1;
+                master_key = Some(PathBuf::from(args.get(i).ok_or("--master-key 需要参数")?));
+            }
             "--host" => {
                 i += 1;
                 host = args.get(i).cloned().ok_or("--host 需要参数")?;
@@ -1307,7 +1508,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         let cmd = positional.get(1).ok_or("manifest 需要 validate 或 plan")?;
         let file = positional.get(2).ok_or("manifest 需要文件路径")?;
         let m = read_manifest(Path::new(file))?;
-        let errs = manifest_errors(&m);
+        let errs = manifest_errors(&m, &secret_roots_for(&providers_dir), Some(&providers_dir));
         if !errs.is_empty() {
             for e in errs {
                 eprintln!("- {e}");
@@ -1329,11 +1530,16 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
+    let secrets = match &master_key {
+        Some(p) => SecretStore::from_key_file(p, true)?,
+        None => SecretStore::from_env()?,
+    };
     if positional[0] == "serve" {
         let token_path = token_file.unwrap_or_else(|| base.join("mcp-token"));
         let base_for_serve = base.clone();
         let providers_for_serve = providers_dir.clone();
         let host_for_serve = host.clone();
+        let secrets_for_serve = secrets.clone();
         tokio::task::spawn_blocking(move || {
             serve(
                 base_for_serve,
@@ -1342,6 +1548,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
                 port,
                 &token_path,
                 allow_revoke,
+                secrets_for_serve,
             )
         })
         .await
@@ -1349,6 +1556,9 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
+    if !valid_provider_id(&provider) {
+        return Err(format!("provider id 不合法：{provider}"));
+    }
     let manifest = manifest_for(&providers_dir, &provider, manifest_path.as_deref())?;
     if provider != manifest.id {
         return Err(format!(
@@ -1356,7 +1566,15 @@ pub async fn run(args: &[String]) -> Result<(), String> {
             manifest.id
         ));
     }
-    let ctx = Ctx::new(base, provider, manifest, token_file)?;
+    let ctx = Ctx::new(
+        base,
+        provider,
+        manifest,
+        token_file,
+        secret_roots_for(&providers_dir),
+        Some(providers_dir.clone()),
+        secrets,
+    )?;
     match positional[0].as_str() {
         "begin" => println!("{}", ctx.begin().await?),
         "finish" => {
@@ -1364,7 +1582,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
             std::io::stdin()
                 .read_to_string(&mut s)
                 .map_err(|e| e.to_string())?;
-            let tok = ctx.finish(s.trim()).await?;
+            let tok = ctx.finish(s.trim(), false).await?;
             println!(
                 "connected: scope={} expires_in={}",
                 tok.get("scope").cloned().unwrap_or(Value::Null),
@@ -1382,4 +1600,209 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         other => return Err(format!("未知命令：{other}\n{}", usage())),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_manifest() -> Manifest {
+        toml::from_str(
+            r#"
+schema = 1
+id = "demo"
+kind = "oauth2"
+
+[client]
+mode = "static"
+client_id = "cid"
+
+[authorize]
+url = "https://auth.example.com/authorize"
+scopes = ["read"]
+
+[token]
+url = "https://auth.example.com/token"
+
+[callback]
+mode = "manual"
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn provider_id_blocks_traversal_and_leading_dots() {
+        assert!(valid_provider_id("cloudflare-mcp"));
+        assert!(valid_provider_id("google.v1_a"));
+        assert!(!valid_provider_id(""));
+        assert!(!valid_provider_id("../escape"));
+        assert!(!valid_provider_id("a..b"));
+        assert!(!valid_provider_id(".hidden"));
+        assert!(!valid_provider_id("-flag"));
+        assert!(!valid_provider_id("a/b"));
+    }
+
+    #[test]
+    fn manifest_errors_reject_opentunnel_bin_and_outside_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = dir.path().join("secrets");
+        let providers = dir.path().join("oauth/providers.d");
+        std::fs::create_dir_all(&secrets).unwrap();
+        std::fs::create_dir_all(&providers).unwrap();
+        let outside = dir.path().join("etc_passwd");
+        std::fs::write(&outside, "x").unwrap();
+
+        let mut m = sample_manifest();
+        m.callback.opentunnel_bin = Some("/bin/sh".into());
+        let errs = manifest_errors(&m, &[secrets.clone()], Some(&providers));
+        assert!(errs.iter().any(|e| e.contains("opentunnel_bin")), "{errs:?}");
+
+        let mut m2 = sample_manifest();
+        m2.client.client_secret_file = Some(outside.to_string_lossy().into_owned());
+        let errs2 = manifest_errors(&m2, &[secrets.clone()], Some(&providers));
+        assert!(errs2.iter().any(|e| e.contains("只能放在")), "{errs2:?}");
+
+        let inside = secrets.join("demo.secret");
+        std::fs::write(&inside, "secret").unwrap();
+        m2.client.client_secret_file = Some(inside.to_string_lossy().into_owned());
+        let errs3 = manifest_errors(&m2, &[secrets], Some(&providers));
+        assert!(errs3.is_empty(), "{errs3:?}");
+    }
+
+    #[tokio::test]
+    async fn finish_requires_matching_state_on_url_and_callback() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = sample_manifest();
+        let ctx = Ctx::new(
+            dir.path().to_path_buf(),
+            "demo".into(),
+            m,
+            None,
+            vec![],
+            None,
+            SecretStore::plaintext_only(),
+        )
+        .unwrap();
+        write_json(
+            &ctx.dir.join("pending.json"),
+            &json!({
+                "state": "expected-state-123",
+                "verifier": "v",
+                "redirect_uri": "http://127.0.0.1:8765/cb",
+                "client_id": "cid",
+                "token_endpoint": "https://127.0.0.1:1/token",
+                "created_at": now(),
+            }),
+        )
+        .unwrap();
+
+        let err = ctx
+            .finish("http://127.0.0.1:8765/cb?code=abc", true)
+            .await
+            .unwrap_err();
+        assert!(err.contains("state"), "{err}");
+
+        let err2 = ctx
+            .finish("http://127.0.0.1:8765/cb?code=abc&state=wrong", false)
+            .await
+            .unwrap_err();
+        assert!(err2.contains("state"), "{err2}");
+
+        let err3 = ctx.finish("bare-code", true).await.unwrap_err();
+        assert!(err3.contains("state"), "{err3}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_secret_atomic_uses_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("tok");
+        write_secret_atomic(&p, b"secret-val").unwrap();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "secret-val");
+    }
+
+    #[test]
+    fn encrypted_oauth_tokens_pending_access_mcp_and_client_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets_dir = dir.path().join("secrets");
+        let oauth_dir = dir.path().join("oauth");
+        std::fs::create_dir_all(&secrets_dir).unwrap();
+        std::fs::create_dir_all(&oauth_dir).unwrap();
+
+        let store = SecretStore::from_key_bytes([0x7d; 32], "test");
+        let client_sec_path = secrets_dir.join("demo.client");
+        store
+            .write_encrypted_atomic(
+                &client_sec_path,
+                &SecretStore::aad_for_token_file(&client_sec_path),
+                b"client-secret-xyz",
+                0o600,
+            )
+            .unwrap();
+
+        let mut m = sample_manifest();
+        m.client.client_secret_file = Some(client_sec_path.to_string_lossy().into_owned());
+        let ctx = Ctx::new(
+            oauth_dir.clone(),
+            "demo".into(),
+            m,
+            None,
+            vec![secrets_dir.clone()],
+            None,
+            store.clone(),
+        )
+        .unwrap();
+
+        // 1) encrypted client_secret_file
+        assert_eq!(ctx.client_secret().unwrap().as_deref(), Some("client-secret-xyz"));
+
+        // 2) encrypted pending.json
+        let pending_path = ctx.dir.join("pending.json");
+        write_secret_json(
+            &ctx.secrets,
+            &pending_path,
+            &SecretStore::aad_oauth_pending(&ctx.provider),
+            &json!({"state":"s1","verifier":"v1"}),
+        )
+        .unwrap();
+        let raw_pending = std::fs::read(&pending_path).unwrap();
+        assert!(SecretStore::is_encrypted(&raw_pending));
+        let dec_pending = read_secret_json(
+            &ctx.secrets,
+            &pending_path,
+            &SecretStore::aad_oauth_pending(&ctx.provider),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(dec_pending["verifier"], "v1");
+
+        // 3) encrypted tokens.json + access_token + status()
+        ctx.save_tokens(
+            &json!({"access_token":"acc-123","refresh_token":"ref-456","expires_in":3600,"scope":"read"}),
+            "read",
+            "https://auth.example.com/token",
+            "cid",
+        )
+        .unwrap();
+        assert!(SecretStore::is_encrypted(&std::fs::read(ctx.dir.join("tokens.json")).unwrap()));
+        let acc_path = ctx.dir.join("access_token");
+        assert!(SecretStore::is_encrypted(&std::fs::read(&acc_path).unwrap()));
+        assert_eq!(store.read_token_file(&acc_path).unwrap(), "acc-123");
+        let st = status(&ctx);
+        assert_eq!(st["state"], "connected");
+        assert_eq!(st["has_refresh"], true);
+
+        // 4) ensure_token_file encrypts mcp-token & refuses overwrite when master key missing
+        let mcp_tok_path = oauth_dir.join("mcp-token");
+        let generated = ensure_token_file(&mcp_tok_path, &store).unwrap();
+        assert!(SecretStore::is_encrypted(&std::fs::read(&mcp_tok_path).unwrap()));
+        assert_eq!(ensure_token_file(&mcp_tok_path, &store).unwrap(), generated);
+
+        let err = ensure_token_file(&mcp_tok_path, &SecretStore::plaintext_only()).unwrap_err();
+        assert!(err.contains("CHUAN_SEC_V1"), "{err}");
+    }
 }

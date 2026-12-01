@@ -141,6 +141,7 @@
 > 一键可用（D45/D48）、多通道投递（D46）、通道 5xx 退避与 `notice` 补发（D47）、OAuth 接入零运维
 > （D49：`oauth_manifest` 含只读 `list`/`get` + 后台自动续期 + `oauth-provider` 内置规程）、安装脚本提示修复。
 > 板上逐条验收仍以 `SBC-VERIFY.md` 为准。
+> **0.5.0-rc.1**：汇总 Phase 0 安全审阅加固（S1–S10，归拢至 `docs/SECURITY.md`）、安装脚本升级自动同步并重启已启用的 `chuan-oauth-mcp.service`、Phase 1 统一主密钥 `CHUAN_SEC_V1`（AES-256-GCM + AAD）落盘加密与 `chuan secrets` CLI（D50，`LoadCredentialEncrypted=` 已在目标板独立验证通过）、Phase 2 纯 Rust 进程内 SSH 客户端（`russh` + `Domain::Remote`、`ssh` 工具、`service kind = "ssh"`、强制固定 `host_key` 指纹与 `ssh-access.jsonl` 审计，D51）。
 > **扩展机制（设计，未实现）**：通道适配器走旁路进程 + UDS（D44），OAuth 走独立 helper +
 > 中继回调 + `token_file`（D45）；内核不加插件 ABI。**协议 v1 + Echo TUI 已实现**（`adapters/echo/`）；
 > **OAuth 手动粘贴版已跑通**（DCR/PKCE/refresh/token_file，`adapters/oauth-mcp/`），
@@ -173,6 +174,7 @@
 | 17 | [`EXTENSIONS.md`](EXTENSIONS.md) | 通道适配器协议与 OAuth 旁路（设计，未实现） |
 | 18 | [`DINGTALK.md`](DINGTALK.md) | 钉钉通道调研：收发能力、限制、与 webhook 机器人对比（暂不采用） |
 | 19 | [`OAUTH-PROVIDERS.md`](OAUTH-PROVIDERS.md) | OAuth provider manifest：agent 起草、主人批准、helper 执行（设计，未实现） |
+| 20 | [`SECURITY.md`](SECURITY.md) | 统一安全文档：威胁模型、隔离与凭据总览、`v0.4.0` 第三方安全审阅发现与修订后加固路线 |
 
 图：`architecture.png`（源 `architecture.dot`，同时导出 `.svg`）。
 历史版本与已合并的文档在 `archive/`。

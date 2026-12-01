@@ -34,86 +34,97 @@ fn now_ms() -> i64 {
 
 #[derive(Clone, Debug)]
 struct Parts {
-    scheme: String,
     host: String,
     port: u16,
-    /// 仅用于调试/展示；请求直接复用原 URL
-    #[allow(dead_code)]
-    path: String,
 }
 
-/// 手写 URL 拆分（不引 url crate）：够用即可，不认用户信息段。
+/// 用 `reqwest::Url` 解析 URL：支持 IPv6 字面量、自动截断 query/fragment，拒绝 user@host。
 fn split_url(raw: &str) -> Result<Parts, String> {
-    let (scheme, rest) = raw
-        .split_once("://")
-        .ok_or_else(|| "URL 需要 http:// 或 https://".to_string())?;
-    let scheme = scheme.to_ascii_lowercase();
+    let u = reqwest::Url::parse(raw).map_err(|e| format!("URL 不合法：{e}"))?;
+    let scheme = u.scheme();
     if scheme != "http" && scheme != "https" {
         return Err(format!("只支持 http/https，收到 {scheme}"));
     }
-    if rest.contains('@') {
+    if !u.username().is_empty() || u.password().is_some() {
         return Err("URL 里不允许带用户信息（user@host）".into());
     }
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    if authority.is_empty() {
-        return Err("URL 缺少主机".into());
-    }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => {
-            let port: u16 = p.parse().map_err(|_| "端口不合法".to_string())?;
-            (h.to_owned(), port)
-        }
-        None => (
-            authority.to_owned(),
-            if scheme == "https" { 443 } else { 80 },
-        ),
-    };
+    let raw_host = u.host_str().ok_or_else(|| "URL 缺少主机".to_string())?;
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host)
+        .to_owned();
     if host.is_empty() {
         return Err("URL 缺少主机".into());
     }
-    Ok(Parts { scheme, host, port, path: path.to_owned() })
+    let port = u
+        .port_or_known_default()
+        .ok_or_else(|| "URL 缺少端口".to_string())?;
+    Ok(Parts { host, port })
 }
 
-/// 只允许公网地址：私网/回环/链路本地/组播/未指定一律拒绝。
+fn is_public_v4(v4: std::net::Ipv4Addr) -> bool {
+    let oct = v4.octets();
+    let cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64;
+    let this_net = oct[0] == 0;
+    let ietf_proto = oct[0] == 192 && oct[1] == 0 && oct[2] == 0;
+    let benchmark = oct[0] == 198 && (oct[1] & 0xfe) == 18;
+    let reserved = oct[0] >= 240;
+    !(v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_unspecified()
+        || v4.is_documentation()
+        || v4.is_multicast()
+        || cgnat
+        || this_net
+        || ietf_proto
+        || benchmark
+        || reserved)
+}
+
+/// 只允许公网地址：私网/回环/链路本地/CGNAT/IPv4-mapped IPv6/组播/未指定一律拒绝。
 fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            !(v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_unspecified()
-                || v4.is_documentation()
-                || v4.is_multicast())
-        }
+        IpAddr::V4(v4) => is_public_v4(v4),
         IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_v4(v4);
+            }
+            let segs = v6.segments();
+            if segs[..6] == [0, 0, 0, 0, 0, 0] {
+                if let Some(v4) = v6.to_ipv4() {
+                    return is_public_v4(v4);
+                }
+            }
+            let nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b && (segs[2] == 1 || segs[2..6] == [0, 0, 0, 0]);
+            let doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
             !(v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
-                || (v6.segments()[0] & 0xffc0) == 0xfe80) // fe80::/10 link local
+                || nat64
+                || doc
+                || (segs[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
+                || (segs[0] & 0xffc0) == 0xfe80) // fe80::/10 link local
         }
     }
 }
 
-async fn guard_host(host: &str, port: u16) -> Result<(), String> {
-    let addrs = tokio::net::lookup_host((host, port))
+async fn guard_host(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>, String> {
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
         .await
-        .map_err(|e| format!("解析 {host} 失败：{e}"))?;
-    let mut any = false;
-    for a in addrs {
-        any = true;
+        .map_err(|e| format!("解析 {host} 失败：{e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("{host} 没有解析到地址"));
+    }
+    for a in &addrs {
         if !is_public_ip(a.ip()) {
             return Err(format!("拒绝访问内网/回环地址：{}", a.ip()));
         }
     }
-    if !any {
-        return Err(format!("{host} 没有解析到地址"));
-    }
-    Ok(())
+    Ok(addrs)
 }
 
 pub(crate) fn append_log(path: &Path, line: &str) {
@@ -198,6 +209,37 @@ impl WebFetchTool {
     }
 }
 
+/// 按顺序生成尝试计划：`false` = 直连，`true` = 走代理。
+///
+/// `Auto` 必须**先直连、失败再试代理**（不要用 `Vec::pop` 倒序）。
+fn proxy_attempts(mode: crate::proxy::Mode, explicit: Option<bool>, has_proxy: bool) -> Vec<bool> {
+    let want = match mode {
+        crate::proxy::Mode::Always => Some(true),
+        crate::proxy::Mode::Never => Some(false),
+        crate::proxy::Mode::Auto => explicit,
+    };
+    match (want, has_proxy) {
+        (Some(true), true) => vec![true],
+        (None, true) if mode == crate::proxy::Mode::Auto => vec![false, true],
+        _ => vec![false],
+    }
+}
+
+fn build_pinned_direct_client(
+    host: &str,
+    addrs: &[std::net::SocketAddr],
+) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("chuan/0.1 (+home assistant)")
+        .no_proxy()
+        .resolve_to_addrs(host, addrs)
+        .build()
+        .map_err(|e| format!("HTTP 客户端初始化失败：{e}"))
+}
+
 #[async_trait]
 impl Tool for WebFetchTool {
     fn spec(&self) -> ToolSpec {
@@ -254,29 +296,27 @@ impl Tool for WebFetchTool {
         loop {
             let parts = split_url(&url)
                 .map_err(|e| ToolError::new(ErrorCode::InvalidArgs, e, false))?;
-            if let Err(e) = guard_host(&parts.host, parts.port).await {
-                self.log_line(&url, &parts.host, None, 0, started.elapsed().as_millis() as i64, &e);
-                return Err(ToolError::new(ErrorCode::NotPermitted, e, false));
-            }
-
-            // 代理策略：显式 true/false 覆盖；Auto 时先直连，失败再走代理
-            let want = match self.mode {
-                crate::proxy::Mode::Always => Some(true),
-                crate::proxy::Mode::Never => Some(false),
-                crate::proxy::Mode::Auto => args.get("proxy").and_then(|v| v.as_bool()),
-            };
-            let mut attempts: Vec<Option<reqwest::Client>> = match (want, &self.proxied) {
-                (Some(true), Some(p)) => vec![Some(p.clone())],
-                (Some(false), _) => vec![None],
-                (None, Some(p)) if self.mode == crate::proxy::Mode::Auto => {
-                    vec![None, Some(p.clone())]
+            let addrs = match guard_host(&parts.host, parts.port).await {
+                Ok(a) => a,
+                Err(e) => {
+                    self.log_line(&url, &parts.host, None, 0, started.elapsed().as_millis() as i64, &e);
+                    return Err(ToolError::new(ErrorCode::NotPermitted, e, false));
                 }
-                _ => vec![None],
             };
+
+            let explicit = args.get("proxy").and_then(|v| v.as_bool());
+            let attempts = proxy_attempts(self.mode, explicit, self.proxied.is_some());
             let mut resp = None;
             let mut last_err = String::new();
-            while let Some(client) = attempts.pop() {
-                let c = client.unwrap_or_else(|| self.client.clone());
+            for use_proxy in attempts {
+                let c = if use_proxy {
+                    self.proxied.clone().unwrap_or_else(|| self.client.clone())
+                } else if parts.host.parse::<IpAddr>().is_err() {
+                    build_pinned_direct_client(&parts.host, &addrs)
+                        .map_err(|e| ToolError::new(ErrorCode::Unavailable, e, false))?
+                } else {
+                    self.client.clone()
+                };
                 match c.get(&url).send().await {
                     Ok(r) => {
                         resp = Some(r);
@@ -313,13 +353,12 @@ impl Tool for WebFetchTool {
                     return Err(ToolError::new(ErrorCode::Unavailable, note, false));
                 };
                 let loc = String::from_utf8_lossy(loc.as_bytes()).to_string();
-                url = if loc.starts_with("http://") || loc.starts_with("https://") {
-                    loc
-                } else if let Some(stripped) = loc.strip_prefix('/') {
-                    format!("{}://{}:{}{}", parts.scheme, parts.host, parts.port, format!("/{stripped}"))
-                } else {
-                    format!("{}://{}:{}/{}", parts.scheme, parts.host, parts.port, loc)
-                };
+                url = reqwest::Url::parse(&url)
+                    .and_then(|base| base.join(&loc))
+                    .map(|u| u.to_string())
+                    .map_err(|e| {
+                        ToolError::new(ErrorCode::Unavailable, format!("重定向 URL 非法：{e}"), false)
+                    })?;
                 continue;
             }
 
@@ -562,10 +601,13 @@ mod tests {
     #[test]
     fn splits_urls() {
         let p = split_url("https://example.com/a?b=1").unwrap();
-        assert_eq!((p.scheme.as_str(), p.host.as_str(), p.port), ("https", "example.com", 443));
-        assert_eq!(p.path, "/a?b=1");
+        assert_eq!((p.host.as_str(), p.port), ("example.com", 443));
         let p = split_url("http://example.com:8080").unwrap();
-        assert_eq!((p.port, p.path.as_str()), (8080, "/"));
+        assert_eq!((p.host.as_str(), p.port), ("example.com", 8080));
+        let p = split_url("https://example.com?cb=https://a:9/x").unwrap();
+        assert_eq!((p.host.as_str(), p.port), ("example.com", 443));
+        let p = split_url("http://[2001:4860:4860::8888]/dns").unwrap();
+        assert_eq!((p.host.as_str(), p.port), ("2001:4860:4860::8888", 80));
         assert!(split_url("ftp://example.com").is_err());
         assert!(split_url("https://u:p@example.com").is_err());
         assert!(split_url("https://example.com:notaport").is_err());
@@ -573,11 +615,37 @@ mod tests {
 
     #[test]
     fn refuses_private_addresses() {
-        for ip in ["127.0.0.1", "10.1.2.3", "192.168.1.1", "172.16.0.1", "169.254.1.1", "::1", "fd00::1"] {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "192.168.1.1",
+            "172.16.0.1",
+            "169.254.1.1",
+            "100.64.0.1",
+            "0.1.2.3",
+            "198.18.0.1",
+            "240.0.0.1",
+            "::1",
+            "fd00::1",
+            "::ffff:127.0.0.1",
+            "::ffff:192.168.1.1",
+            "2001:db8::1",
+            "64:ff9b::127.0.0.1",
+        ] {
             assert!(!is_public_ip(ip.parse().unwrap()), "{ip} 应被拒绝");
         }
         for ip in ["1.1.1.1", "93.184.216.34", "2606:4700::1111"] {
             assert!(is_public_ip(ip.parse().unwrap()), "{ip} 应放行");
         }
+    }
+
+    #[test]
+    fn auto_proxy_tries_direct_before_proxy() {
+        use crate::proxy::Mode;
+        assert_eq!(proxy_attempts(Mode::Auto, None, true), vec![false, true]);
+        assert_eq!(proxy_attempts(Mode::Auto, Some(true), true), vec![true]);
+        assert_eq!(proxy_attempts(Mode::Auto, Some(false), true), vec![false]);
+        assert_eq!(proxy_attempts(Mode::Always, None, true), vec![true]);
+        assert_eq!(proxy_attempts(Mode::Never, None, true), vec![false]);
     }
 }

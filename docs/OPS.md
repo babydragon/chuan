@@ -473,6 +473,44 @@ services  = "never"   # http/mcp 默认直连（国内服务绕代理更慢）
   `capabilities`）已写进 `deploy/chuan.service`；遗漏的表现是"目录权限看着没问题，但工具报
   `Read-only file system`/写临时文件被拒"。`scripts/check-install.sh` 会断言这一条。
 
+### 统一落盘加密（`chuan secrets`，Phase 1）
+
+除了启动引导凭据（`telegram_token`、`zai_key` 继续由 systemd `LoadCredential=` 注入），业务凭据（`<config>/secrets/<name>`、`weixin.json`、`oauth` 状态与 token、未来的 `secrets/ssh/<name>`）均已支持统一 32B `chuan_master` + `CHUAN_SEC_V1`（AES-256-GCM + AAD）加密存储，且运行期兼容已有明文。常用运维命令如下（完整安全模型见 `docs/SECURITY.md §4`）：
+
+```bash
+chuan --config /etc/chuan/chuan.toml secrets init-master      # 生成 32B 主密钥并给出 systemd drop-in 步骤
+chuan --config /etc/chuan/chuan.toml secrets status           # 查看主密钥指纹与各凭据加密/校验状态
+chuan --config /etc/chuan/chuan.toml secrets set <name>       # 无回显读入 token 或 SSH 私钥并加密写盘
+chuan --config /etc/chuan/chuan.toml secrets migrate --dry-run
+chuan --config /etc/chuan/chuan.toml secrets migrate          # 原地加密已有明文（留 .bak 后原子替换）
+chuan --config /etc/chuan/chuan.toml secrets rekey --old-key <old> --new-key <new>
+```
+
+通过 systemd drop-in（`/etc/systemd/system/chuan.service.d/master-key.conf` 与 `chuan-oauth-mcp.service.d/master-key.conf`）写入 `LoadCredentialEncrypted=chuan_master:/etc/chuan/secrets/chuan_master.cred`，后续升级 `install.sh` 不会覆盖该 drop-in，并会自动同步修正 `chuan_master*` / `*.cred` / `*.bak*` 的 `0400 root:root` 权限。
+
+### 远端运维主机（`kind = "ssh"`，Phase 2）
+
+远端 SBC/VPS 通过 `services.d/<name>.toml`（`kind = "ssh"`）接入，属于高危域 `Domain::Remote`（`[policy] remote = "ask"`，成员不可用）。私钥必须先由主人录入 `<config>/secrets/ssh/<name>`，并固定远端 `SHA256:...` 公钥指纹：
+
+```bash
+ssh-keyscan -t ed25519 192.0.2.10 | ssh-keygen -lf -   # 获取远端主机指纹 SHA256:...
+chuan --config /etc/chuan/chuan.toml secrets set node-a --kind ssh
+```
+
+对应的 `services.d/node-a.toml`（也可在聊天里走 `service(action="add", kind="ssh", ...)` 审批写入）：
+
+```toml
+kind = "ssh"
+host = "192.0.2.10"
+port = 22
+user = "ops"
+key_file = "/etc/chuan/secrets/ssh/node-a"
+host_key = "SHA256:..."
+timeout_s = 30
+# allow_commands = ["uptime", "systemctl status"]   # 可选命令前缀白名单（拒 shell 拼接符）
+# auto_approve = ["uptime"]                         # 可选：仅对主人免审批的精确只读命令
+```
+
 `<config>` 默认 `~/.config/chuan`，`<skills>/<library>/<media>` 默认在 `~/.local/share/chuan/` 下。
 
 ```toml

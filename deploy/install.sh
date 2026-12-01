@@ -70,7 +70,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" >/dev/null 2>&1 && pwd || 
 
 # ---------- 找资产目录（release 解包 = 与本脚本同级；仓库 = deploy/） ----------
 asset() {
-  for d in "$SCRIPT_DIR" "$SCRIPT_DIR/deploy"; do
+  for d in "$SCRIPT_DIR" "$SCRIPT_DIR/deploy" "$SCRIPT_DIR/../adapters/oauth-mcp"; do
     [[ -f "$d/$1" ]] && { echo "$d/$1"; return 0; }
   done
   return 1
@@ -249,7 +249,9 @@ install_opentunnel() {
     if "${curl_cmd[@]}" -o "$tmp/SHA256SUMS" "$rel/SHA256SUMS" 2>/dev/null        && grep -q " $file\$" "$tmp/SHA256SUMS"; then
       ( cd "$tmp" && grep " $file\$" SHA256SUMS | sha256sum -c - )         || { say "OpenTunnel 包校验失败；跳过"; rm -rf "$tmp"; return 0; }
     else
-      say "取不到 OpenTunnel SHA256SUMS，跳过校验"
+      say "取不到 OpenTunnel SHA256SUMS，拒绝安装未校验包；跳过"
+      rm -rf "$tmp"
+      return 0
     fi
     mkdir -p "$tmp/pkg"
     tar -xzf "$tmp/$file" -C "$tmp/pkg" || { say "OpenTunnel 包解压失败；跳过"; rm -rf "$tmp"; return 0; }
@@ -374,8 +376,9 @@ else
 fi
 
 # 5. 凭据文件权限校正
-#    - unit 里 LoadCredential 引用的（以及 *.cred）：systemd 以 root 读 → 0400 root:root
-#    - 其余（service 的 token_file）：daemon 以服务用户读 → 0440 root:<group>
+#    - unit 里 LoadCredential / LoadCredentialEncrypted 引用的（以及 chuan_master* / *.cred / *.bak*）：
+#      systemd 以 root 读或仅主密钥/备份 → 0400 root:root
+#    - 其余（service 的 token_file、ssh/ 下私钥密文）：daemon 以服务用户读 → 0440 root:<group>
 declare -A ROOT_ONLY=()
 UNIT_SRC="$(asset chuan.service || true)"
 if [[ -n $UNIT_SRC ]]; then
@@ -384,6 +387,12 @@ if [[ -n $UNIT_SRC ]]; then
       LoadCredential=*)
         spec=${line#LoadCredential=}
         ROOT_ONLY[${spec%%:*}]=1
+        ROOT_ONLY[$(basename "${spec#*:}")]=1
+        ;;
+      LoadCredentialEncrypted=*)
+        spec=${line#LoadCredentialEncrypted=}
+        ROOT_ONLY[${spec%%:*}]=1
+        ROOT_ONLY[$(basename "${spec#*:}")]=1
         ;;
     esac
   done < "$UNIT_SRC"
@@ -392,12 +401,24 @@ if [[ -d $SECRETS ]]; then
   while IFS= read -r f; do
     [[ -f $f ]] || continue
     base=$(basename "$f")
-    if [[ -n "${ROOT_ONLY[$base]:-}" || $base == *.cred ]]; then
+    if [[ -n "${ROOT_ONLY[$base]:-}" || $base == chuan_master || $base == chuan_master.* || $base == *.cred || $base == *.bak || $base == *.bak.* ]]; then
       ensure_file "$f" 0400 root root
     else
       ensure_file "$f" 0440 root "$SVC_GROUP"
     fi
   done < <(find "$SECRETS" -maxdepth 1 -type f 2>/dev/null)
+  if [[ -d $SECRETS/ssh ]]; then
+    ensure_dir "$SECRETS/ssh" 0750 root "$SVC_GROUP"
+    while IFS= read -r f; do
+      [[ -f $f ]] || continue
+      base=$(basename "$f")
+      if [[ $base == *.bak || $base == *.bak.* ]]; then
+        ensure_file "$f" 0400 root root
+      else
+        ensure_file "$f" 0440 root "$SVC_GROUP"
+      fi
+    done < <(find "$SECRETS/ssh" -maxdepth 1 -type f 2>/dev/null)
+  fi
 fi
 
 # 6. systemd 单元
@@ -430,17 +451,19 @@ else
   rm -f "$tmp_unit"
 fi
 
-# OAuth helper（可选，跟 --with-opentunnel 一起装）：manifest 在配置目录，
-# token/pending 状态在状态目录。它不是 chuan 的硬依赖，失败只警告。
+# OAuth helper（可选，跟 --with-opentunnel 一起装；或者已装过时升级同步更新 unit）。
 OAUTH_UNIT="$(asset chuan-oauth-mcp.service)" || true
-if [[ $WITH_OPENTUNNEL -eq 1 ]]; then
+if [[ -z $R ]]; then
+  OAUTH_UNIT_DST="/etc/systemd/system/chuan-oauth-mcp.service"
+else
+  OAUTH_UNIT_DST="$UNITDIR/chuan-oauth-mcp.service"
+fi
+OAUTH_INSTALLED=0
+if [[ $WITH_OPENTUNNEL -eq 1 || -f "$OAUTH_UNIT_DST" ]]; then
   if [[ -n $OAUTH_UNIT ]]; then
-    if [[ -z $R ]]; then
-      run install -Dm644 -o root -g root "$OAUTH_UNIT" /etc/systemd/system/chuan-oauth-mcp.service
-    else
-      run install -Dm644 -o root -g root "$OAUTH_UNIT" "$UNITDIR/chuan-oauth-mcp.service"
-    fi
-  else
+    run install -Dm644 -o root -g root "$OAUTH_UNIT" "$OAUTH_UNIT_DST"
+    OAUTH_INSTALLED=1
+  elif [[ $WITH_OPENTUNNEL -eq 1 ]]; then
     say "包里没有 chuan-oauth-mcp.service；跳过 OAuth helper（可稍后按文档手工放）"
   fi
 fi
@@ -547,6 +570,12 @@ if [[ -z $R ]]; then
       run systemctl restart chuan-oauth-mcp.service
     else
       run systemctl start chuan-oauth-mcp.service
+    fi
+  elif [[ $ENABLE -eq 1 && $OAUTH_INSTALLED -eq 1 ]]; then
+    # 已有 install 过 chuan-oauth-mcp.service 且正在跑：升级未带 --with-opentunnel 也要重启它以切换新二进制
+    if systemctl is-active --quiet chuan-oauth-mcp.service 2>/dev/null; then
+      run systemctl reset-failed chuan-oauth-mcp.service || true
+      run systemctl restart chuan-oauth-mcp.service
     fi
   fi
   if [[ $ENABLE -eq 1 ]]; then

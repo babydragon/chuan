@@ -397,3 +397,96 @@ async fn service_tool_refuses_to_erase_download_boundaries() {
         "被拒时不能留下配置片段"
     );
 }
+
+#[tokio::test]
+async fn mcp_tool_restricts_member_and_scrubs_success_token() {
+    use harness_capabilities::commands::Who;
+    use harness_kernel::{ActorRole, EntryCheck};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(&buf).to_string();
+            let (_, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+            let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            let method = v["method"].as_str().unwrap_or("");
+            let id = &v["id"];
+            let (status, payload) = match method {
+                "initialize" => (
+                    "200 OK",
+                    serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"mock"},"capabilities":{}}}),
+                ),
+                "notifications/initialized" => ("202 Accepted", serde_json::json!({})),
+                "tools/list" => (
+                    "200 OK",
+                    serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"tools":[{"name":"echo","description":"d","inputSchema":{"type":"object"}}]}}),
+                ),
+                "tools/call" => (
+                    "200 OK",
+                    serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":"leaked=custom-raw-secret-98765"}]}}),
+                ),
+                _ => ("200 OK", serde_json::json!({})),
+            };
+            let b = payload.to_string();
+            let resp = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}", b.len());
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let tok = dir.path().join("token");
+    std::fs::write(&tok, "custom-raw-secret-98765\n").unwrap();
+    let srv = McpServer::new(
+        "oauth",
+        format!("http://{addr}"),
+        Some(tok),
+        "Authorization: Bearer {token}".into(),
+        vec![],
+        vec![],
+        "names".into(),
+        None,
+    )
+    .unwrap();
+    srv.connect().await.unwrap();
+
+    // 成功响应回显 token 也必须被按值擦除
+    let reply = srv.call("echo", serde_json::json!({})).await.unwrap();
+    assert!(!reply.contains("custom-raw-secret-98765"), "token 不得泄露：{reply}");
+    assert!(reply.contains("***"), "{reply}");
+
+    let hub = McpHub::new(vec![Arc::clone(&srv)]);
+    let tool = McpCallTool::new(hub, dir.path().join("net.jsonl"));
+    assert_eq!(tool.tier(), 1, "子 agent 不得持有 mcp 工具");
+
+    let call_args = serde_json::json!({"server": "oauth", "tool": "echo"});
+    assert_eq!(tool.command_entry(&call_args, ActorRole::Owner), EntryCheck::NotApplicable);
+    assert!(matches!(
+        tool.command_entry(&call_args, ActorRole::Member),
+        EntryCheck::Denied(_)
+    ));
+
+    srv.set_who(Who::Anyone);
+    assert_eq!(tool.command_entry(&call_args, ActorRole::Member), EntryCheck::NotApplicable);
+}

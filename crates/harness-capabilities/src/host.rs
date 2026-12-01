@@ -126,12 +126,21 @@ pub fn masks_for(grants: &Grants) -> Vec<PathBuf> {
 
 /// 便于测试：给定主路径与遮蔽项，算"哪些需要盖掉"。
 ///
-/// 判据是"**父目录被授权了**"——只有整块挂进来才需要盖；父目录没挂，路径根本不存在。
+/// 判据是"**父目录会被挂进来**"（持久 `always` 挂载或本次临时 `ephemeral` 挂载）——
+/// 只有整块挂进来才需要盖；父目录没挂，路径根本不存在。
 fn masks_for_in(grants: &Grants, protected: &[&str]) -> Vec<PathBuf> {
     protected
         .iter()
         .map(PathBuf::from)
-        .filter(|p| p.exists() && grants.paths.iter().any(|g| p.starts_with(&g.path)))
+        .filter(|p| {
+            p.exists()
+                && grants
+                    .paths
+                    .iter()
+                    .filter(|g| g.approval == crate::grants::Approval::Always)
+                    .chain(grants.ephemeral.iter())
+                    .any(|g| p.starts_with(&g.path))
+        })
         .collect()
 }
 
@@ -262,6 +271,25 @@ net = "host"
             &[secrets.to_str().unwrap(), cfg.to_str().unwrap(), "/nonexistent/x"],
         );
         assert_eq!(masks.len(), 2, "两个存在的都必须遮，不存在的不算");
+        assert!(masks.contains(&secrets));
+        assert!(masks.contains(&cfg));
+    }
+
+    #[test]
+    fn ephemeral_parent_grant_still_masks_protected() {
+        let d = tempfile::tempdir().unwrap();
+        let etc = d.path().join("etc");
+        std::fs::create_dir_all(etc.join("secrets")).unwrap();
+        std::fs::write(etc.join("chuan.toml"), b"token = 1").unwrap();
+        let grants = crate::grants::from_toml("[host.path]\n\"/usr\" = { mode = \"ro\" }\n")
+            .unwrap()
+            .with_ephemeral(&[etc.to_string_lossy().into_owned()])
+            .unwrap();
+
+        let secrets = etc.join("secrets");
+        let cfg = etc.join("chuan.toml");
+        let masks = masks_for_in(&grants, &[secrets.to_str().unwrap(), cfg.to_str().unwrap()]);
+        assert_eq!(masks.len(), 2, "临时挂载父目录时也必须遮蔽 PROTECTED");
         assert!(masks.contains(&secrets));
         assert!(masks.contains(&cfg));
     }

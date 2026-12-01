@@ -52,10 +52,11 @@ impl Cli {
 }
 
 fn usage() -> String {
-    "用法: chuan [backup] [weixin-login] [oauth-mcp ...] [--config <toml>] [--provider <p>] [--model <m>] [--db <path>]\n\
+    "用法: chuan [backup] [weixin-login] [oauth-mcp ...] [secrets ...] [--config <toml>] [--provider <p>] [--model <m>] [--db <path>]\n\
      \n\
      \x20 weixin-login   扫码登录微信（ClawBot/iLink），凭据写入 [weixin] credential_file\n\
-     \x20 oauth-mcp      OAuth provider manifest / 授权 / 刷新 / 本地 MCP 服务".into()
+     \x20 oauth-mcp      OAuth provider manifest / 授权 / 刷新 / 本地 MCP 服务\n\
+     \x20 secrets        统一主密钥与凭据信封管理（init-master / set / status / migrate / rekey）".into()
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -117,9 +118,10 @@ pub struct FileConfig {
 
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct ServiceFile {
-    /// "http"（默认）或 "mcp"
+    /// "http"（默认）、"mcp" 或 "ssh"
     #[serde(default = "default_service_kind")]
     pub kind: String,
+    #[serde(default)]
     pub base: String,
     pub token_file: Option<String>,
     /// 默认 `Authorization: Bearer {token}`
@@ -160,6 +162,25 @@ pub struct ServiceFile {
     /// 技能可设置的请求头及取值白名单
     #[serde(default)]
     pub header_allow: std::collections::BTreeMap<String, Vec<String>>,
+    /// MCP 服务对谁开放："owner"（默认）或 "anyone"（家人可用）
+    #[serde(default)]
+    pub who: Option<String>,
+    /// SSH 主机配置字段（`kind = "ssh"`）
+    pub host: Option<String>,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    pub user: Option<String>,
+    pub key_file: Option<String>,
+    pub host_key: Option<String>,
+    pub timeout_s: Option<u64>,
+    #[serde(default)]
+    pub allow_commands: Vec<String>,
+    #[serde(default)]
+    pub auto_approve: Vec<String>,
+}
+
+fn default_ssh_port() -> u16 {
+    harness_capabilities::ssh::DEFAULT_SSH_PORT
 }
 
 #[derive(Clone, Debug, Deserialize, Default)]
@@ -337,6 +358,9 @@ pub struct PolicyFile {
     /// 宿主只读观测（L3：/proc、systemctl status）：默认放行
     #[serde(default = "verdict_allow")]
     pub host_observe: Verdict,
+    /// 远端运维（SSH）：默认逐条确认
+    #[serde(default = "verdict_ask")]
+    pub remote: Verdict,
     /// 已退役（D22）：只用于提示改名，不参与判定
     #[serde(default)]
     pub host_exec: Option<Verdict>,
@@ -354,6 +378,7 @@ impl Default for PolicyFile {
             host: Verdict::Ask,
             host_elevated: Verdict::Deny,
             host_observe: Verdict::Allow,
+            remote: Verdict::Ask,
             host_exec: None,
         }
     }
@@ -799,6 +824,8 @@ pub struct Config {
     pub library_dir: String,
     pub services: Vec<harness_capabilities::Service>,
     pub mcp_servers: Vec<std::sync::Arc<harness_capabilities::McpServer>>,
+    pub ssh_hosts: Vec<harness_capabilities::SshHost>,
+    pub ssh_log: String,
     pub config_dir: std::path::PathBuf,
     pub runtime_dir: String,
     pub pip_index: Option<String>,
@@ -812,6 +839,8 @@ pub struct Config {
     pub roles_dir: std::path::PathBuf,
     /// 实际使用的配置文件路径（`[host]` 授权表就从这个文件热加载）
     pub config_path: Option<std::path::PathBuf>,
+    /// 统一凭据信封加解密句柄
+    pub secrets: harness_capabilities::SecretStore,
 }
 
 /// "+08:00" / "-05:30" / "8" → 分钟
@@ -841,7 +870,12 @@ pub fn expand_tilde(p: &str) -> PathBuf {
     }
 }
 
-fn read_secret(inline: &Option<String>, file: &Option<String>, label: &str) -> Result<String, String> {
+fn read_secret(
+    inline: &Option<String>,
+    file: &Option<String>,
+    label: &str,
+    secrets: &harness_capabilities::SecretStore,
+) -> Result<String, String> {
     if let Some(v) = inline {
         if !v.trim().is_empty() {
             return Ok(v.trim().to_owned());
@@ -849,11 +883,69 @@ fn read_secret(inline: &Option<String>, file: &Option<String>, label: &str) -> R
     }
     if let Some(f) = file {
         let p = expand_tilde(f);
-        return std::fs::read_to_string(&p)
+        return secrets
+            .read_token_file(&p)
             .map(|s| s.trim().to_owned())
             .map_err(|e| format!("读取 {label} 失败 {}: {e}", p.display()));
     }
     Err(format!("缺少 {label}（用 *_file 引用）"))
+}
+
+/// `chuan secrets` 子命令所需的路径与引导凭据列表（不触发全量通道校验）。
+#[derive(Clone, Debug)]
+pub struct SecretsPathsConfig {
+    pub secrets_dir: PathBuf,
+    pub oauth_dir: PathBuf,
+    pub weixin_credential: PathBuf,
+    /// 通过 systemd `LoadCredential=` 注入的引导文件，migrate 默认跳过它们。
+    pub bootstrap_files: Vec<PathBuf>,
+}
+
+pub fn secrets_paths_config(explicit_config: Option<PathBuf>) -> Result<SecretsPathsConfig, String> {
+    let cli = Cli { config: explicit_config, ..Default::default() };
+    let path = find_config(&cli);
+    let mut file = FileConfig::default();
+    if let Some(p) = &path {
+        let text = std::fs::read_to_string(p)
+            .map_err(|e| format!("读取配置 {}: {e}", p.display()))?;
+        file = toml::from_str(&text).map_err(|e| format!("解析 {}: {e}", p.display()))?;
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let config_dir = path
+        .as_ref()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from(format!("{home}/.config/chuan")));
+    let secrets_dir = config_dir.join("secrets");
+    let db_path = file
+        .storage
+        .db
+        .as_deref()
+        .map(expand_tilde)
+        .unwrap_or_else(|| PathBuf::from(format!("{home}/.local/share/chuan/chuan.db")));
+    let state_root = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("/var/lib/chuan"));
+    let oauth_dir = state_root.join("oauth");
+    let weixin_credential = expand_tilde(
+        file.weixin
+            .credential_file
+            .as_deref()
+            .unwrap_or("~/.config/chuan/secrets/weixin.json"),
+    );
+    let mut bootstrap_files = Vec::new();
+    for opt in [&file.telegram.token_file, &file.engine.api_key_file] {
+        if let Some(p) = opt {
+            bootstrap_files.push(expand_tilde(p));
+        }
+    }
+    Ok(SecretsPathsConfig {
+        secrets_dir,
+        oauth_dir,
+        weixin_credential,
+        bootstrap_files,
+    })
 }
 
 /// 查找配置文件：CLI > CHUAN_CONFIG > ~/.config/chuan/chuan.toml > /etc/chuan/chuan.toml
@@ -1100,9 +1192,10 @@ pub fn load(cli: &Cli) -> Result<Config, String> {
             ));
         }
     }
+    let secrets = harness_capabilities::SecretStore::from_env()?;
     enabled_channels.dedup();
     // 只开微信时不需要 Telegram token：缺了不该挡住启动
-    let token = match read_secret(&token, &token_file, "telegram token") {
+    let token = match read_secret(&token, &token_file, "telegram token", &secrets) {
         Ok(t) => t,
         Err(e) if !enabled_channels.iter().any(|c| c == "telegram") => {
             eprintln!("config: 未配置 telegram token（当前通道={enabled_channels:?}，忽略）：{e}");
@@ -1113,7 +1206,7 @@ pub fn load(cli: &Cli) -> Result<Config, String> {
     let api_key = if provider == "echo" {
         String::new()
     } else {
-        read_secret(&api_key_inline, &api_key_file, "模型 api key")?
+        read_secret(&api_key_inline, &api_key_file, "模型 api key", &secrets)?
     };
 
     // ---- 模型窗口 / 上下文预算 / 视觉能力（D43）----
@@ -1173,6 +1266,80 @@ pub fn load(cli: &Cli) -> Result<Config, String> {
     let system_prompt = compose_prompt(crate::system_prompt::DEFAULT, append);
 
     let home = std::env::var("HOME").unwrap_or_default();
+    let db_resolved = db.unwrap_or_else(|| format!("{home}/.local/share/chuan/chuan.db"));
+    let ssh_log = Path::new(&db_resolved)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join("ssh-access.jsonl").to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("{home}/.local/share/chuan/ssh-access.jsonl"));
+    let secrets_dir = config_dir.join("secrets");
+    let ssh_hosts: Vec<harness_capabilities::SshHost> = file
+        .services
+        .iter()
+        .filter(|(_, s)| s.kind.eq_ignore_ascii_case("ssh"))
+        .filter_map(|(name, s)| {
+            let host = match s.host.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                Some(h) => h.to_owned(),
+                None => {
+                    eprintln!("跳过 SSH 主机 {name}：缺少 host");
+                    return None;
+                }
+            };
+            if s.port == 0 {
+                eprintln!("跳过 SSH 主机 {name}：port 不能为 0");
+                return None;
+            }
+            let user = match s.user.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                Some(u) => u.to_owned(),
+                None => {
+                    eprintln!("跳过 SSH 主机 {name}：缺少 user");
+                    return None;
+                }
+            };
+            let host_key = match s.host_key.as_deref().map(str::trim) {
+                Some(hk) => {
+                    if let Err(e) = harness_capabilities::ssh::validate_host_key(hk) {
+                        eprintln!("跳过 SSH 主机 {name}：{e}");
+                        return None;
+                    }
+                    hk.to_owned()
+                }
+                None => {
+                    eprintln!("跳过 SSH 主机 {name}：缺少 host_key（必须固定 SHA256 指纹）");
+                    return None;
+                }
+            };
+            let kf_raw = match s.key_file.as_deref() {
+                Some(k) => k,
+                None => {
+                    eprintln!("跳过 SSH 主机 {name}：缺少 key_file");
+                    return None;
+                }
+            };
+            let key_file = match harness_capabilities::ssh::validate_key_path(kf_raw, &secrets_dir) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("跳过 SSH 主机 {name}：{e}");
+                    return None;
+                }
+            };
+            Some(harness_capabilities::SshHost {
+                name: name.clone(),
+                host,
+                port: s.port,
+                user,
+                key_file,
+                host_key,
+                timeout_s: s
+                    .timeout_s
+                    .unwrap_or(harness_capabilities::ssh::DEFAULT_TIMEOUT_S)
+                    .clamp(1, harness_capabilities::ssh::MAX_TIMEOUT_S),
+                allow_commands: s.allow_commands.clone(),
+                auto_approve: s.auto_approve.clone(),
+                secrets: secrets.clone(),
+            })
+        })
+        .collect();
     Ok(Config {
         app_name: file.app.name,
         enabled_channels,
@@ -1203,7 +1370,7 @@ pub fn load(cli: &Cli) -> Result<Config, String> {
             .inbox
             .clone()
             .unwrap_or_else(|| format!("{home}/.local/share/chuan/inbox")),
-        db: db.unwrap_or_else(|| format!("{home}/.local/share/chuan/chuan.db")),
+        db: db_resolved,
         lock: lock.unwrap_or_else(|| format!("{home}/.local/share/chuan/chuan.lock")),
         backup_dir: file.backup.dir,
         backup_keep_days: file.backup.keep_days,
@@ -1218,6 +1385,7 @@ pub fn load(cli: &Cli) -> Result<Config, String> {
             host: file.policy.host,
             host_elevated: file.policy.host_elevated,
             host_observe: file.policy.host_observe,
+            remote: file.policy.remote,
             extra_tools: require_approval,
         },
         max_retries: file.engine.max_retries,
@@ -1359,6 +1527,13 @@ pub fn load(cli: &Cli) -> Result<Config, String> {
                         _ => None,
                     },
                 )
+                .map(|srv| {
+                    srv.set_secrets(secrets.clone());
+                    if s.who.as_deref().is_some_and(|w| w.eq_ignore_ascii_case("anyone")) {
+                        srv.set_who(harness_capabilities::commands::Who::Anyone);
+                    }
+                    srv
+                })
                 .map_err(|e| tracing::warn!(service = %name, error = %e, "mcp 初始化失败"))
                 .ok()
             })
@@ -1366,7 +1541,16 @@ pub fn load(cli: &Cli) -> Result<Config, String> {
         services: file
             .services
             .iter()
-            .filter(|(_, s)| !s.kind.eq_ignore_ascii_case("mcp"))
+            .filter(|(name, s)| {
+                if s.kind.eq_ignore_ascii_case("mcp") || s.kind.eq_ignore_ascii_case("ssh") {
+                    return false;
+                }
+                if s.base.trim().is_empty() {
+                    eprintln!("跳过 HTTP 服务 {name}：缺少 base");
+                    return false;
+                }
+                true
+            })
             .map(|(name, s)| harness_capabilities::Service {
                 name: name.clone(),
                 base: s.base.clone(),
@@ -1399,8 +1583,12 @@ pub fn load(cli: &Cli) -> Result<Config, String> {
                 allow_methods: s.allow_methods.clone(),
                 allow_paths: s.allow_paths.clone(),
                 header_allow: s.header_allow.clone(),
+                secrets: secrets.clone(),
             })
             .collect(),
+        ssh_hosts,
+        ssh_log,
+        secrets,
         library_dir: file
             .library
             .dir
@@ -1529,6 +1717,26 @@ keep_days = 3
     fn rejects_unknown_arg() {
         let args = vec!["chuan".to_string(), "--nope".to_string()];
         assert!(Cli::parse(args.into_iter()).is_err());
+    }
+
+    #[test]
+    fn parses_ssh_service_fragment() {
+        let text = r#"
+kind = "ssh"
+host = "192.0.2.10"
+user = "ops"
+key_file = "/etc/chuan/secrets/ssh/node-a"
+host_key = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+allow_commands = ["uptime"]
+auto_approve = ["uptime"]
+"#;
+        let s: ServiceFile = toml::from_str(text).unwrap();
+        assert_eq!(s.kind, "ssh");
+        assert_eq!(s.port, 22);
+        assert_eq!(s.host.as_deref(), Some("192.0.2.10"));
+        assert_eq!(s.user.as_deref(), Some("ops"));
+        assert_eq!(s.allow_commands, vec!["uptime"]);
+        assert_eq!(s.auto_approve, vec!["uptime"]);
     }
 }
 
