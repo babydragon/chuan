@@ -142,6 +142,7 @@
 > （D49：`oauth_manifest` 含只读 `list`/`get` + 后台自动续期 + `oauth-provider` 内置规程）、安装脚本提示修复。
 > 板上逐条验收仍以 `SBC-VERIFY.md` 为准。
 > **0.5.0-rc.1**：汇总 Phase 0 安全审阅加固（S1–S10，归拢至 `docs/SECURITY.md`）、安装脚本升级自动同步并重启已启用的 `chuan-oauth-mcp.service`、Phase 1 统一主密钥 `CHUAN_SEC_V1`（AES-256-GCM + AAD）落盘加密与 `chuan secrets` CLI（D50，`LoadCredentialEncrypted=` 已在目标板独立验证通过）、Phase 2 纯 Rust 进程内 SSH 客户端（`russh` + `Domain::Remote`、`ssh` 工具、`service kind = "ssh"`、强制固定 `host_key` 指纹与 `ssh-access.jsonl` 审计，D51）。
+> **0.5.0-rc.2**：未知工具名自纠与连续 3 轮熔断（误调 `_approval` 等不存在工具名不再直接中断整轮 run，回喂提示供下轮修正）+ 补齐 `ssh` `_approval` 说明；修复 `secrets/ssh` 目录权限（`install.sh` 预建 `0750 root:chuan`，`secrets set --kind ssh` 显式设 `0750` 并继承属组）；CLI 增强（`--version`/`-V`、`secrets` 任意位置参数、`sudo chuan secrets` 自动通过 `systemd-creds decrypt` 解密 `chuan_master.cred`）；新增统一 `service` 内置规程（覆盖 `http`/`mcp`/`ssh`）并同步工具说明，回写目标板实测记录。
 > **扩展机制（设计，未实现）**：通道适配器走旁路进程 + UDS（D44），OAuth 走独立 helper +
 > 中继回调 + `token_file`（D45）；内核不加插件 ABI。**协议 v1 + Echo TUI 已实现**（`adapters/echo/`）；
 > **OAuth 手动粘贴版已跑通**（DCR/PKCE/refresh/token_file，`adapters/oauth-mcp/`），

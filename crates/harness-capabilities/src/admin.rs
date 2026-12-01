@@ -522,13 +522,12 @@ impl Tool for ServiceTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "service".into(),
-            description: "在运行时添加/删除第三方服务（`kind=http|mcp`）。\
-主人只负责把 key 放进凭据文件；**写配置、连接、试调由你来做**。\
-加完立刻可用（不用重启），并写入 services.d/ 供下次启动加载。\
-要让**技能脚本**也能调用它，先取 `playbook(\"service-gateway\")` 按步骤做：\
-加 `expose_to_skills = true` 与 `allow_methods` / `allow_paths` / `header_allow`\
-（技能看不到凭据，只能发清单内的请求；审批卡会列出整份清单）。\
-加 MCP 服务会当场握手，失败会返回原因，按原因改参数再 add 一次即可。"
+            description: "在运行时添加/删除外部服务或远端 SSH 主机（`kind=http|mcp|ssh`）。\
+主人只负责通过 `chuan secrets set` 把凭据/私钥加密放进 secrets 目录；**写配置、校验与试调由你来做**。\
+加完立刻热生效（不用改 chuan.toml、不用重启），并写入 services.d/ 供下次启动加载。\
+接入任何新服务或 SSH 主机前先取 `playbook(\"service\")`；\
+要让**技能脚本**调用 HTTP 服务，先取 `playbook(\"service-gateway\")`；OAuth 服务先取 `playbook(\"oauth-provider\")`。\
+加 MCP 服务会当场握手；加 SSH 主机必须给 `host_key`（`SHA256:...`）与 `secrets/ssh/` 下的加密私钥。"
                 .into(),
             parameters: serde_json::json!({
                 "type": "object",

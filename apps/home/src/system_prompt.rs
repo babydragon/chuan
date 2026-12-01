@@ -179,6 +179,10 @@ pub const CAPABILITY: &str = include_str!("../playbooks/capability.md");
 /// 建/管 user timer 的 SOP（P4.6-B）。随二进制发布，可用 `playbooks/timer.md` 覆盖。
 pub const TIMER: &str = include_str!("../playbooks/timer.md");
 
+/// 外部服务与 SSH 主机通用接入 SOP（http / mcp / ssh）：随二进制发布，可用
+/// `playbooks/service.md` 覆盖。
+pub const SERVICE: &str = include_str!("../playbooks/service.md");
+
 /// 让技能经宿主网关调有鉴权服务的 SOP（D41）。随二进制发布，可用
 /// `playbooks/service-gateway.md` 覆盖。
 pub const SERVICE_GATEWAY: &str = include_str!("../playbooks/service-gateway.md");
@@ -272,6 +276,30 @@ mod tests {
             assert!(
                 !SERVICE_GATEWAY.contains(banned),
                 "service-gateway 规程里混进了具体环境：{banned}"
+            );
+        }
+    }
+
+    #[test]
+    fn service_playbook_covers_http_mcp_ssh() {
+        for needle in [
+            "kind = \"http\"",
+            "kind = \"mcp\"",
+            "kind = \"ssh\"",
+            "chuan secrets set",
+            "service(action=\"add\"",
+            "SHA256:",
+            "service-gateway",
+            "oauth-provider",
+            "allow_commands",
+            "auto_approve",
+        ] {
+            assert!(SERVICE.contains(needle), "service 规程缺了 {needle}");
+        }
+        for banned in ["10.84.", "velop", "192.168."] {
+            assert!(
+                !SERVICE.contains(banned),
+                "service 规程里混进了具体环境：{banned}"
             );
         }
     }

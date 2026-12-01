@@ -52,7 +52,7 @@ impl Cli {
 }
 
 fn usage() -> String {
-    "用法: chuan [backup] [weixin-login] [oauth-mcp ...] [secrets ...] [--config <toml>] [--provider <p>] [--model <m>] [--db <path>]\n\
+    "用法: chuan [--version] [backup] [weixin-login] [oauth-mcp ...] [secrets ...] [--config <toml>] [--provider <p>] [--model <m>] [--db <path>]\n\
      \n\
      \x20 weixin-login   扫码登录微信（ClawBot/iLink），凭据写入 [weixin] credential_file\n\
      \x20 oauth-mcp      OAuth provider manifest / 授权 / 刷新 / 本地 MCP 服务\n\

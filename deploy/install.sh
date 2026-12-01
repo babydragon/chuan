@@ -274,8 +274,9 @@ install_opentunnel() {
 # /etc/chuan 必须与 unit 的 ConfigurationDirectoryMode 一致（0750），组为服务组：
 # 否则 daemon 读不到 0640 的配置，systemd 每次启动还会告警。
 ensure_dir "$ETC"            0750 root "$SVC_GROUP"
-# secrets 目录要让服务用户"进得去"（x 位）；文件权限见第 5 步
+# secrets 目录要让服务用户"进得去"（x 位）；ssh/ 存加密私钥；文件权限见第 5 步
 ensure_dir "$SECRETS"        0750 root "$SVC_GROUP"
+ensure_dir "$SECRETS/ssh"    0750 root "$SVC_GROUP"
 # agent 通过 publish_playbook 写这里（D23/D35），必须让服务用户可写
 ensure_dir "$ETC/playbooks"  0770 root "$SVC_GROUP"
 ensure_dir "$ETC/prompts"    0750 root "$SVC_GROUP"
@@ -529,6 +530,7 @@ cat <<NEXT
 目录与权限（本脚本会建好并校正已有安装）：
   /etc/chuan                0750 root:$SVC_GROUP
   /etc/chuan/secrets        0750 root:$SVC_GROUP   （文件见上）
+  /etc/chuan/secrets/ssh    0750 root:$SVC_GROUP   （SSH 加密私钥，0440 root:$SVC_GROUP）
   /etc/chuan/services.d     0770 root:$SVC_GROUP   （运行期加的服务写这里）
   /etc/chuan/commands.d     0770 root:$SVC_GROUP   （命令条目，D31：写进表即免审批）
   /etc/chuan/ipptool        0755 root:root         （ipptool 查询定义，如墨量）

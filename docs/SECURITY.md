@@ -275,5 +275,5 @@
 
 - [x] `systemd-creds encrypt` 与 `LoadCredentialEncrypted=` 在目标板上独立验证通过（**2026-12-01 实测**：无硬件 TPM2，退回 host key `/var/lib/systemd/credential.secret`，非 root `DynamicUser=yes` 解密读取 `$CREDENTIALS_DIRECTORY` 正常，见 [`docs/SBC-VERIFY.md`](SBC-VERIFY.md)；`chuan.service` / `chuan-oauth-mcp.service` 挂载 `chuan_master.cred` 的重启联调随第 3 条一并待新 rc 上板验证）。
 - [ ] `chuan.service` 开启 `ProtectSystem=strict` 与 `ReadWritePaths=-/etc/chuan/oauth/providers.d` 后，`oauth_manifest(install)` 不报 `EROFS`。
-- [ ] `chuan secrets migrate` 在真实数据目录执行后，静态服务、微信、OAuth 刷新均无需重新扫码或重授权即可正常运行。
-- [ ] 目标板真实联调一台局域网设备/VPS 的 `ssh` 工具（`chuan secrets set --kind ssh` 录入密钥 + 固定 `host_key` 指纹 + `ssh-access.jsonl` 落盘，验证 CI `riscv64` `cargo zigbuild` 二进制可用）。
+- [x] `chuan secrets migrate` 在真实数据目录执行后，静态服务、微信、OAuth 刷新均无需重新扫码或重授权即可正常运行（**2026-12-01 实测通过**：11 项全加密、删明文后微信/Telegram/HTTP/OAuth MCP 全部正常）。
+- [ ] 目标板真实联调一台局域网设备/VPS 的 `ssh` 工具（**2026-12-01 部分实测通过**：CI `riscv64` `cargo zigbuild` 二进制已真实连一台局域网设备走通审批卡与 `uptime` 执行；`ssh-access.jsonl` 现场抽查与错误 `host_key` 指纹拒绝待复核）。

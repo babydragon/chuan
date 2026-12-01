@@ -75,6 +75,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 子命令：`chuan hostd ...`（root 单元，D22 的 L2）。它不是应用主流程，
     // 只做「argv 授权表 + env -i + 审计」，见 capabilities::hostd。
     let argv: Vec<String> = std::env::args().collect();
+    if matches!(argv.get(1).map(String::as_str), Some("--version" | "-V")) {
+        println!("chuan {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if argv.get(1).map(|s| s.as_str()) == Some("hostd") {
         let rest = &argv[2..];
         let cfg = match harness_capabilities::hostd::config_from_args(rest) {
@@ -101,8 +105,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    if argv.get(1).map(String::as_str) == Some("secrets") {
-        if let Err(e) = secrets_cli::run(&argv[2..]) {
+    if let Some(sec_args) = extract_subcommand(&argv, "secrets") {
+        if let Err(e) = secrets_cli::run(&sec_args) {
             eprintln!("secrets: {e}");
             std::process::exit(2);
         }
@@ -577,6 +581,7 @@ async fn daemon(cfg: &config::Config) -> Result<(), Box<dyn std::error::Error>> 
         ("webhook", crate::system_prompt::WEBHOOK),
         ("capability", crate::system_prompt::CAPABILITY),
         ("timer", crate::system_prompt::TIMER),
+        ("service", crate::system_prompt::SERVICE),
         ("service-gateway", crate::system_prompt::SERVICE_GATEWAY),
         ("oauth-provider", crate::system_prompt::OAUTH_PROVIDER),
     ];
@@ -1027,5 +1032,54 @@ mod weixin_secrets_tests {
         assert!(load_weixin_accounts(&path, &plain_store).is_err());
         let wrong_store = SecretStore::from_key_bytes([0x11; 32], "wrong");
         assert!(load_weixin_accounts(&path, &wrong_store).is_err());
+    }
+}
+
+/// 从 `argv` 中提取任意位置的顶层子命令（如 `--config /etc/chuan/chuan.toml secrets init-master`），
+/// 跳过已知带值选项的参数位，避免把 `--config /tmp/secrets` 误认成子命令。
+fn extract_subcommand(argv: &[String], name: &str) -> Option<Vec<String>> {
+    let mut i = 1usize;
+    while i < argv.len() {
+        let cur = argv[i].as_str();
+        if cur == name {
+            let mut merged = Vec::with_capacity(argv.len().saturating_sub(2));
+            merged.extend_from_slice(&argv[1..i]);
+            merged.extend_from_slice(&argv[i + 1..]);
+            return Some(merged);
+        }
+        if matches!(
+            cur,
+            "--config" | "--provider" | "--model" | "--db" | "--master-key" | "--oauth-dir"
+        ) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod cli_subcommand_tests {
+    use super::extract_subcommand;
+
+    #[test]
+    fn extracts_secrets_regardless_of_option_order_and_ignores_option_values() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            extract_subcommand(&s(&["chuan", "secrets", "status"]), "secrets"),
+            Some(s(&["status"]))
+        );
+        assert_eq!(
+            extract_subcommand(
+                &s(&["chuan", "--config", "/etc/chuan/chuan.toml", "secrets", "init-master"]),
+                "secrets"
+            ),
+            Some(s(&["--config", "/etc/chuan/chuan.toml", "init-master"]))
+        );
+        assert_eq!(
+            extract_subcommand(&s(&["chuan", "--config", "secrets"]), "secrets"),
+            None
+        );
     }
 }

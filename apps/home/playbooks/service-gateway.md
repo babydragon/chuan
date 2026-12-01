@@ -23,13 +23,11 @@
 
 ```bash
 read -rsp '密码: ' P; echo
-umask 077
-printf 'admin:%s' "$P" | base64 -w0 > /etc/chuan/secrets/<名字>
+printf 'admin:%s' "$P" | base64 -w0 | sudo chuan secrets set <名字> --config /etc/chuan/chuan.toml
 unset P
-sudo chown root:chuan /etc/chuan/secrets/<名字>
-sudo chmod 0440 /etc/chuan/secrets/<名字>
-sudo -u chuan head -n1 /etc/chuan/secrets/<名字>   # 能读到才算对
 ```
+
+（该命令会用主密钥 `CHUAN_SEC_V1` 加密写盘并设好 `0440 root:chuan` 权限；若尚未启用主密钥再退回人工 `install -m 0440 -o root -g chuan`。）
 
 不要要求主人把密码发到聊天里，也不要把任何凭据写进 `/ws` 或技能参数。
 

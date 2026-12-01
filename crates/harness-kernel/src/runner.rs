@@ -94,6 +94,28 @@ fn strip_meta(args: &serde_json::Value) -> serde_json::Value {
     v
 }
 
+/// 连续几轮全都只调不存在的工具名时才真正中止（防止死循环）；单次误调回喂错误让模型自纠。
+const MAX_CONSECUTIVE_UNKNOWN_TOOL_TURNS: u32 = 3;
+
+fn unknown_tool_feedback(name: &str, tools: &ToolRegistry) -> String {
+    let available: Vec<String> = tools.specs().into_iter().map(|s| s.name).collect();
+    let extra = if name == "_approval" {
+        "（提示：`_approval` 只是工具调用参数里的说明字段，不是独立工具，\
+         审批卡会在你调用需确认的工具时由系统自动弹出；如果前面步骤已完成，请直接总结回复或改用正确工具重试。）"
+    } else {
+        ""
+    };
+    if available.is_empty() {
+        format!("工具 `{name}` 不存在{extra}；当前无可用工具，请直接回复。")
+    } else {
+        format!(
+            "工具 `{name}` 不存在{extra}；请勿编造工具名。\
+             当前可用工具：{}",
+            available.join("、")
+        )
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RunnerError {
     #[error(transparent)]
@@ -237,6 +259,7 @@ impl<'a, S: Store, D: TurnDriver> Runner<'a, S, D> {
         // token 预算只提醒两档，避免每轮都唠叨
         let mut warned_half = false;
         let mut warned_near = false;
+        let mut consecutive_unknown_turns: u32 = 0;
 
         loop {
             if cancel.is_cancelled() {
@@ -400,6 +423,16 @@ impl<'a, S: Store, D: TurnDriver> Runner<'a, S, D> {
                     });
                 }
                 Ok(Step::Tools { text, calls }) => {
+                    let all_unknown =
+                        !calls.is_empty() && calls.iter().all(|c| self.tools.get(&c.name).is_none());
+                    if all_unknown {
+                        consecutive_unknown_turns += 1;
+                        if consecutive_unknown_turns >= MAX_CONSECUTIVE_UNKNOWN_TOOL_TURNS {
+                            return Err(RunnerError::ToolNotFound(calls[0].name.clone()));
+                        }
+                    } else {
+                        consecutive_unknown_turns = 0;
+                    }
                     if !text.trim().is_empty() {
                         said.push(text.clone());
                     }
@@ -494,8 +527,11 @@ impl<'a, S: Store, D: TurnDriver> Runner<'a, S, D> {
 
         let mut records = Vec::with_capacity(calls.len());
         for c in calls {
-            let tool = self.tools.get(&c.name).ok_or_else(|| RunnerError::ToolNotFound(c.name.clone()))?;
-            let effect = tool.effect();
+            let effect = self
+                .tools
+                .get(&c.name)
+                .map(|t| t.effect())
+                .unwrap_or(EffectClass::Pure);
             records.push(ToolCallRecord {
                 call: c.call.clone(),
                 name: c.name.clone(),
@@ -525,7 +561,33 @@ impl<'a, S: Store, D: TurnDriver> Runner<'a, S, D> {
         system_prompt: &str,
         sink: &crate::driver::EventSink,
     ) -> Result<(), RunnerError> {
-        let tool = self.tools.get(&call.name).ok_or_else(|| RunnerError::ToolNotFound(call.name.clone()))?;
+        let Some(tool) = self.tools.get(&call.name) else {
+            let feedback = unknown_tool_feedback(&call.name, self.tools);
+            tracing::warn!(
+                tool = %call.name,
+                call = %call.call.0,
+                "模型调用了不存在的工具，已回喂错误供自纠"
+            );
+            let mut tx = self.store.begin_write().await?;
+            tx.close_tool_call(call.call.clone(), "error", feedback.clone())
+                .await?;
+            tx.append(NewEvent {
+                conv: conv.clone(),
+                run: run.clone(),
+                turn: Some(turn_id.clone()),
+                kind: EventKind::MsgToolResult,
+                payload: serde_json::json!({
+                    "call_id": call.call.0,
+                    "ok": false,
+                    "preview": feedback,
+                }),
+                dedupe_key: None,
+            })
+            .await?;
+            tx.commit().await?;
+            turn.on_tool_result(call.call.clone(), false, feedback).await?;
+            return Ok(());
+        };
 
         if let Some(gate) = self.gate {
             let asked_at = Instant::now();

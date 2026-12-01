@@ -72,6 +72,12 @@ impl SecretStore {
         Self::from_key_bytes_with_path(bytes, source, None)
     }
 
+    /// 从原始字节（32B 二进制或 64 位十六进制文本）解析主密钥，不落地写临时文件。
+    pub fn from_raw_key_data(raw: &[u8], source: impl Into<String>) -> Result<Self, String> {
+        let key = parse_master_key(raw)?;
+        Ok(Self::from_key_bytes(key, source))
+    }
+
     fn from_key_bytes_with_path(
         bytes: [u8; MASTER_KEY_LEN],
         source: impl Into<String>,

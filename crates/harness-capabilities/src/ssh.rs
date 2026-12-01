@@ -632,7 +632,7 @@ impl Tool for SshTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "ssh".into(),
-            description: "在已授权的远端主机（SBC/VPS）上通过 SSH 执行运维命令（私钥由宿主加密保管，远端公钥指纹固定；成员账号不可用，默认每次需确认）"
+            description: "在已授权的远端主机（SBC/VPS）上通过 SSH 执行运维命令（私钥由宿主加密保管，远端公钥指纹固定；成员账号不可用，默认每次需确认；接入新主机请先取 `playbook(\"service\")` 再调 `service(action=\"add\", kind=\"ssh\", ...)`）"
                 .into(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -658,9 +658,10 @@ impl Tool for SshTool {
                     },
                     "_approval": {
                         "type": "object",
+                        "description": "审批卡上给非程序员看的解释字段（非独立工具）；触发审批时必填",
                         "properties": {
-                            "why": { "type": "string" },
-                            "impact": { "type": "string" }
+                            "why": { "type": "string", "description": "一句人话：要在远端执行什么、为什么需要" },
+                            "impact": { "type": "string", "description": "影响面：只读 / 写文件 / 装软件 / 改配置" }
                         },
                         "required": ["why", "impact"]
                     }

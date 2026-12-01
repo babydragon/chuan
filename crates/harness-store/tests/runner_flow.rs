@@ -27,6 +27,7 @@ struct FakeDriver {
     systems: Mutex<Vec<Option<String>>>,
     tools_seen: Mutex<Vec<Vec<String>>>,
     models: Mutex<Vec<String>>,
+    tool_results: Arc<Mutex<Vec<(CallId, bool, String)>>>,
 }
 
 impl FakeDriver {
@@ -37,6 +38,7 @@ impl FakeDriver {
             systems: Mutex::new(Vec::new()),
             tools_seen: Mutex::new(Vec::new()),
             models: Mutex::new(Vec::new()),
+            tool_results: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -57,12 +59,16 @@ impl TurnDriver for FakeDriver {
         self.seen.lock().unwrap().push(history.to_vec());
         self.models.lock().unwrap().push(spec.model.clone());
         self.systems.lock().unwrap().push(spec.system_prompt.clone());
-        Ok(Box::new(FakeTurn { steps: Arc::clone(&self.steps) }))
+        Ok(Box::new(FakeTurn {
+            steps: Arc::clone(&self.steps),
+            tool_results: Arc::clone(&self.tool_results),
+        }))
     }
 }
 
 struct FakeTurn {
     steps: Arc<Mutex<VecDeque<Step>>>,
+    tool_results: Arc<Mutex<Vec<(CallId, bool, String)>>>,
 }
 
 #[async_trait]
@@ -74,7 +80,8 @@ impl Turn for FakeTurn {
             .pop_front()
             .ok_or_else(|| EngineError::Provider("exhausted".into()))
     }
-    async fn on_tool_result(&mut self, _c: CallId, _ok: bool, _p: String) -> Result<(), EngineError> {
+    async fn on_tool_result(&mut self, c: CallId, ok: bool, p: String) -> Result<(), EngineError> {
+        self.tool_results.lock().unwrap().push((c, ok, p));
         Ok(())
     }
     fn canceller(&self) -> CancellationToken {
@@ -341,22 +348,60 @@ async fn cancel_interrupts_running_tool_promptly() {
 }
 
 #[tokio::test]
-async fn unknown_tool_fails_loudly() {
+async fn unknown_tool_feeds_error_back_and_recovers() {
     let store = EphemeralStore::new();
-    let driver = FakeDriver::new(vec![Step::Tools {
+    let driver = FakeDriver::new(vec![
+        Step::Tools {
+            text: String::new(),
+            calls: vec![ToolCallRequest {
+                call: CallId::from("c9"),
+                name: "_approval".into(),
+                args: serde_json::json!({}),
+            }],
+        },
+        Step::Done { text: "已改好并完成回复".into(), finish: FinishReason::Stop },
+    ]);
+    let mut registry = harness_kernel::ToolRegistry::new();
+    registry.register(Arc::new(EchoTool));
+    let env = NoopEnv;
+    let runner = Runner { store: &store, driver: &driver, tools: &registry, env: &env, lanes: lanes(), spawner: None, gate: None, outbox: None, docs: None };
+    let pair = EventSink::channel(8);
+    let out = runner.run(request(), pair.sink, CancellationToken::new()).await.unwrap();
+    assert_eq!(out.status, harness_kernel::RunStatus::Done);
+    assert_eq!(out.text, "已改好并完成回复");
+
+    let fed = driver.tool_results.lock().unwrap();
+    assert_eq!(fed.len(), 1);
+    assert!(!fed[0].1);
+    assert!(fed[0].2.contains("`_approval`") && fed[0].2.contains("echo"), "{}", fed[0].2);
+
+    let rows = {
+        let mut rd = store.begin_read().await.unwrap();
+        rd.tool_calls(ConversationId::from("c1")).await.unwrap()
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, "finished");
+    assert!(rows[0].preview.as_deref().unwrap_or("").contains("`_approval`"));
+}
+
+#[tokio::test]
+async fn repeated_unknown_tools_fail_loudly() {
+    let store = EphemeralStore::new();
+    let bad = |id: &str| Step::Tools {
         text: String::new(),
         calls: vec![ToolCallRequest {
-            call: CallId::from("c9"),
+            call: CallId::from(id),
             name: "nope".into(),
             args: serde_json::json!({}),
         }],
-    }]);
+    };
+    let driver = FakeDriver::new(vec![bad("c1"), bad("c2"), bad("c3")]);
     let registry = harness_kernel::ToolRegistry::new();
     let env = NoopEnv;
     let runner = Runner { store: &store, driver: &driver, tools: &registry, env: &env, lanes: lanes(), spawner: None, gate: None, outbox: None, docs: None };
     let pair = EventSink::channel(8);
     let err = runner.run(request(), pair.sink, CancellationToken::new()).await.unwrap_err();
-    assert!(matches!(err, RunnerError::ToolNotFound(_)));
+    assert!(matches!(err, RunnerError::ToolNotFound(ref n) if n == "nope"), "{err:?}");
 }
 
 // ---------------- ConversationActor 接线测试 ----------------

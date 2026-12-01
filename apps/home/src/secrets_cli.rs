@@ -100,11 +100,9 @@ fn run_with(
     paths_override: Option<SecretsPathsConfig>,
     input_override: Option<&[u8]>,
 ) -> Result<String, String> {
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+    if args.is_empty() {
         return Ok(format!("{}\n", usage()));
     }
-    let sub = args[0].as_str();
-    let rest = &args[1..];
 
     let mut cfg_path: Option<PathBuf> = None;
     let mut master_key_path: Option<PathBuf> = None;
@@ -121,50 +119,64 @@ fn run_with(
     let mut positional: Vec<String> = Vec::new();
 
     let mut i = 0;
-    while i < rest.len() {
-        match rest[i].as_str() {
+    while i < args.len() {
+        match args[i].as_str() {
             "--config" => {
                 i += 1;
-                cfg_path = Some(PathBuf::from(rest.get(i).ok_or("--config 需要参数")?));
+                cfg_path = Some(PathBuf::from(args.get(i).ok_or("--config 需要参数")?));
             }
             "--master-key" => {
                 i += 1;
-                master_key_path = Some(PathBuf::from(rest.get(i).ok_or("--master-key 需要参数")?));
+                master_key_path = Some(PathBuf::from(args.get(i).ok_or("--master-key 需要参数")?));
             }
             "--oauth-dir" => {
                 i += 1;
-                oauth_dir_override = Some(PathBuf::from(rest.get(i).ok_or("--oauth-dir 需要参数")?));
+                oauth_dir_override = Some(PathBuf::from(args.get(i).ok_or("--oauth-dir 需要参数")?));
             }
             "--out" => {
                 i += 1;
-                out_path = Some(PathBuf::from(rest.get(i).ok_or("--out 需要参数")?));
+                out_path = Some(PathBuf::from(args.get(i).ok_or("--out 需要参数")?));
             }
             "--force" => force = true,
             "--hex" => hex_mode = true,
             "--dry-run" => dry_run = true,
             "--kind" => {
                 i += 1;
-                kind = rest.get(i).cloned().ok_or("--kind 需要参数")?.to_ascii_lowercase();
+                kind = args.get(i).cloned().ok_or("--kind 需要参数")?.to_ascii_lowercase();
             }
             "--file" => {
                 i += 1;
-                explicit_file = Some(PathBuf::from(rest.get(i).ok_or("--file 需要参数")?));
+                explicit_file = Some(PathBuf::from(args.get(i).ok_or("--file 需要参数")?));
             }
             "--stdin" => force_stdin = true,
             "--old-key" => {
                 i += 1;
-                old_key = Some(PathBuf::from(rest.get(i).ok_or("--old-key 需要参数")?));
+                old_key = Some(PathBuf::from(args.get(i).ok_or("--old-key 需要参数")?));
             }
             "--new-key" => {
                 i += 1;
-                new_key = Some(PathBuf::from(rest.get(i).ok_or("--new-key 需要参数")?));
+                new_key = Some(PathBuf::from(args.get(i).ok_or("--new-key 需要参数")?));
             }
             "-h" | "--help" => return Ok(format!("{}\n", usage())),
+            a if a.starts_with("--config=") => {
+                cfg_path = Some(PathBuf::from(&a["--config=".len()..]));
+            }
+            a if a.starts_with("--master-key=") => {
+                master_key_path = Some(PathBuf::from(&a["--master-key=".len()..]));
+            }
+            a if a.starts_with("--oauth-dir=") => {
+                oauth_dir_override = Some(PathBuf::from(&a["--oauth-dir=".len()..]));
+            }
             a if a.starts_with('-') => return Err(format!("未知选项：{a}\n\n{}", usage())),
             a => positional.push(a.to_owned()),
         }
         i += 1;
     }
+
+    if positional.is_empty() || positional[0] == "help" {
+        return Ok(format!("{}\n", usage()));
+    }
+    let sub = positional[0].as_str();
 
     let mut paths = match paths_override {
         Some(p) => p,
@@ -182,9 +194,9 @@ fn run_with(
         ),
         "set" => {
             let name = positional
-                .first()
+                .get(1)
                 .ok_or_else(|| "set 需要凭据名：chuan secrets set <name>".to_owned())?;
-            let store = load_store_required(master_key_path.as_deref())?;
+            let (store, _) = load_store_for_cli(&paths, master_key_path.as_deref(), false)?;
             cmd_set(
                 &paths,
                 &store,
@@ -197,7 +209,7 @@ fn run_with(
         }
         "status" => cmd_status(&paths, master_key_path.as_deref()),
         "migrate" => {
-            let store = load_store_required(master_key_path.as_deref())?;
+            let (store, _) = load_store_for_cli(&paths, master_key_path.as_deref(), false)?;
             cmd_migrate(&paths, &store, dry_run)
         }
         "rekey" => {
@@ -209,19 +221,85 @@ fn run_with(
     }
 }
 
-fn load_store_required(explicit: Option<&Path>) -> Result<SecretStore, String> {
-    let store = match explicit {
-        Some(p) => SecretStore::from_key_file(p, true)?,
-        None => SecretStore::from_env()?,
-    };
-    if !store.has_key() {
-        return Err(
-            "未加载主密钥 chuan_master：请先执行 `chuan secrets init-master`，\
-             或通过 --master-key / CHUAN_MASTER_KEY_FILE / systemd LoadCredentialEncrypted= 提供"
-                .into(),
-        );
+fn decrypt_systemd_cred(path: &Path) -> Result<SecretStore, String> {
+    let mut out = std::process::Command::new("systemd-creds")
+        .args(["decrypt", &format!("--name={CREDENTIAL_NAME}")])
+        .arg(path)
+        .arg("-")
+        .output()
+        .map_err(|e| format!("调用 systemd-creds decrypt {} 失败：{e}", path.display()))?;
+    if !out.status.success() {
+        zero_vec(&mut out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(format!(
+            "systemd-creds 解密 {} 失败（{}）：{}",
+            path.display(),
+            out.status,
+            if stderr.is_empty() {
+                "可能需要 root 权限".to_owned()
+            } else {
+                stderr
+            }
+        ));
     }
-    Ok(store)
+    let res = SecretStore::from_raw_key_data(
+        &out.stdout,
+        format!("systemd-creds:{}", path.display()),
+    );
+    zero_vec(&mut out.stdout);
+    res
+}
+
+fn load_explicit_key(path: &Path) -> Result<SecretStore, String> {
+    if path.extension().and_then(|s| s.to_str()) == Some("cred") {
+        decrypt_systemd_cred(path)
+    } else {
+        SecretStore::from_key_file(path, true)
+    }
+}
+
+fn load_store_for_cli(
+    paths: &SecretsPathsConfig,
+    explicit: Option<&Path>,
+    allow_plain: bool,
+) -> Result<(SecretStore, Option<String>), String> {
+    if let Some(p) = explicit {
+        return Ok((load_explicit_key(p)?, None));
+    }
+    let env_store = SecretStore::from_env().map_err(|e| format!("主密钥配置有误：{e}"))?;
+    if env_store.has_key() {
+        return Ok((env_store, None));
+    }
+    let cred_path = paths.secrets_dir.join(format!("{CREDENTIAL_NAME}.cred"));
+    let auto_disabled = std::env::var_os("CHUAN_NO_SYSTEMD_CREDS_AUTO").is_some();
+    if !auto_disabled && cred_path.is_file() {
+        match decrypt_systemd_cred(&cred_path) {
+            Ok(store) => return Ok((store, None)),
+            Err(e) if allow_plain => {
+                return Ok((
+                    SecretStore::plaintext_only(),
+                    Some(format!(
+                        "检测到 {}，自动解密未成功（{e}）；可改用 sudo 执行或传 --master-key",
+                        cred_path.display()
+                    )),
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "检测到 {} 但自动解密失败：{e}（请用 sudo 执行，或通过 --master-key / CHUAN_MASTER_KEY_FILE 指定）",
+                    cred_path.display()
+                ));
+            }
+        }
+    }
+    if allow_plain {
+        return Ok((SecretStore::plaintext_only(), None));
+    }
+    Err(
+        "未加载主密钥 chuan_master：请先执行 `chuan secrets init-master`，\
+         或通过 --master-key / CHUAN_MASTER_KEY_FILE / systemd LoadCredentialEncrypted= 提供"
+            .into(),
+    )
 }
 
 fn cmd_init_master(out: PathBuf, force: bool, hex_mode: bool) -> Result<String, String> {
@@ -313,6 +391,10 @@ fn cmd_set(
         return Err("输入的凭据内容为空，已取消".into());
     }
 
+    if kind == "ssh" && explicit_file.is_none() {
+        ensure_ssh_dir(&paths.secrets_dir)?;
+    }
+
     let mode = item_kind.default_mode();
     store.write_encrypted_atomic(&target, &aad, &plain, mode)?;
     inherit_parent_gid(&target);
@@ -333,17 +415,22 @@ fn cmd_set(
     ))
 }
 
+fn ensure_ssh_dir(secrets_dir: &Path) -> Result<PathBuf, String> {
+    let dir = secrets_dir.join("ssh");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("创建 SSH 凭据目录 {} 失败：{e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750))
+            .map_err(|e| format!("设置 {} 权限失败：{e}", dir.display()))?;
+    }
+    inherit_parent_gid(&dir);
+    Ok(dir)
+}
+
 fn cmd_status(paths: &SecretsPathsConfig, explicit_key: Option<&Path>) -> Result<String, String> {
-    let store = match explicit_key {
-        Some(p) => Some(SecretStore::from_key_file(p, true)?),
-        None => match SecretStore::from_env() {
-            Ok(s) => Some(s),
-            Err(e) => {
-                return Err(format!("主密钥配置有误：{e}"));
-            }
-        },
-    };
-    let store = store.unwrap_or_default();
+    let (store, auto_hint) = load_store_for_cli(paths, explicit_key, true)?;
     let targets = collect_targets(paths);
     let mut out = String::new();
     match store.fingerprint() {
@@ -351,7 +438,12 @@ fn cmd_status(paths: &SecretsPathsConfig, explicit_key: Option<&Path>) -> Result
             "主密钥：已加载（指纹={fp}，来源={}）\n",
             store.source().unwrap_or("-")
         )),
-        None => out.push_str("主密钥：未加载（明文兼容模式）\n"),
+        None => {
+            out.push_str("主密钥：未加载（明文兼容模式）\n");
+            if let Some(hint) = auto_hint {
+                out.push_str(&format!("提示：{hint}\n"));
+            }
+        }
     }
 
     if targets.is_empty() {
@@ -497,8 +589,8 @@ fn cmd_rekey(
     new_key_path: &Path,
     dry_run: bool,
 ) -> Result<String, String> {
-    let old_store = SecretStore::from_key_file(old_key_path, true)?;
-    let new_store = SecretStore::from_key_file(new_key_path, true)?;
+    let old_store = load_explicit_key(old_key_path)?;
+    let new_store = load_explicit_key(new_key_path)?;
     if old_store.fingerprint() == new_store.fingerprint() {
         return Err("旧主密钥与新主密钥指纹相同，无需重加密".into());
     }
@@ -1039,5 +1131,27 @@ mod tests {
             store2.read_bytes(&ssh_file, &SecretStore::aad_ssh("vps-a")).unwrap(),
             ssh_key
         );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ssh_dir_mode = std::fs::metadata(paths.secrets_dir.join("ssh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let ssh_file_mode = std::fs::metadata(&ssh_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(ssh_dir_mode, 0o750);
+            assert_eq!(ssh_file_mode, 0o440);
+        }
+
+        // 6) 通用参数放在子命令前后都应生效
+        let st_before = run_with(
+            &s_args(&["--master-key", &master2.to_string_lossy(), "status"]),
+            Some(paths.clone()),
+            None,
+        )
+        .unwrap();
+        assert!(st_before.contains("解密失败 0"), "{st_before}");
     }
 }

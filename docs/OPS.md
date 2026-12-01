@@ -486,7 +486,7 @@ chuan --config /etc/chuan/chuan.toml secrets migrate          # 原地加密已�
 chuan --config /etc/chuan/chuan.toml secrets rekey --old-key <old> --new-key <new>
 ```
 
-通过 systemd drop-in（`/etc/systemd/system/chuan.service.d/master-key.conf` 与 `chuan-oauth-mcp.service.d/master-key.conf`）写入 `LoadCredentialEncrypted=chuan_master:/etc/chuan/secrets/chuan_master.cred`，后续升级 `install.sh` 不会覆盖该 drop-in，并会自动同步修正 `chuan_master*` / `*.cred` / `*.bak*` 的 `0400 root:root` 权限。
+通过 systemd drop-in（`/etc/systemd/system/chuan.service.d/master-key.conf` 与 `chuan-oauth-mcp.service.d/master-key.conf`）写入 `LoadCredentialEncrypted=chuan_master:/etc/chuan/secrets/chuan_master.cred`，后续升级 `install.sh` 不会覆盖该 drop-in，并会自动同步修正 `chuan_master*` / `*.cred` / `*.bak*` 的 `0400 root:root` 权限。已删除明文 `chuan_master` 且仅保留 `chuan_master.cred` 时，以 `sudo chuan secrets set/status/migrate` 运行会在未显式传 `--master-key` 时自动调用 `systemd-creds decrypt` 解密加载主密钥（也可通过 `--master-key <file.cred>` 显式指定）。
 
 ### 远端运维主机（`kind = "ssh"`，Phase 2）
 

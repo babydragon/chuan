@@ -14,7 +14,7 @@
 
 ## 0. 编译与依赖
 
-- [ ] `cargo zigbuild --target riscv64gc-unknown-linux-gnu --release` 通过（含 rusqlite bundled / rustls / russh，⚠️ 新增 `russh` 待 CI `cargo zigbuild` 复核）
+- [x] `cargo zigbuild --target riscv64gc-unknown-linux-gnu --release` 通过（**2026-12-01 实测**：包含 `rusqlite bundled` / `rustls` / `russh 0.65.4` + `ring`，开发机 `cargo zigbuild` 37.4s 通过，CI `v0.5.0-rc.1` 双架构构建通过）
 - [x] `bwrap --version` ≥ 0.11，且两组参数都被接受（**2026-10-27 实测**：离线 `exec` 与联网 `lan_exec` 均可执行，两组参数都被接受）：
       离线：`--unshare-all`
       联网：`--unshare-user --unshare-ipc --unshare-pid --unshare-uts --unshare-cgroup-try`
@@ -91,24 +91,13 @@
       `systemd-creds encrypt` 退回本机 host key `/var/lib/systemd/credential.secret` 加密成功；
       `systemd-run --wait --pipe -p DynamicUser=yes -p LoadCredentialEncrypted=...` 解密读取 `$CREDENTIALS_DIRECTORY`
       正常，退出码 `0`，耗时 `110ms` / 峰值 `2.2M`）
-- [ ] `chuan` 接入 `LoadCredentialEncrypted=chuan_master:...` drop-in 与 `chuan secrets migrate`（待新 rc 上板实测；
-      出厂 unit 默认用 `LoadCredential=` + `0400 root:root`）：
-      ```bash
-      systemd-analyze has-tpm2 || true
-      sudo chuan --config /etc/chuan/chuan.toml secrets init-master
-      sudo systemd-creds encrypt --name=chuan_master /etc/chuan/secrets/chuan_master /etc/chuan/secrets/chuan_master.cred
-      sudo chmod 0400 /etc/chuan/secrets/chuan_master.cred && sudo chown root:root /etc/chuan/secrets/chuan_master.cred
-      # 写入 /etc/systemd/system/chuan.service.d/master-key.conf（与 chuan-oauth-mcp.service.d/master-key.conf）：
-      #   [Service]
-      #   LoadCredentialEncrypted=chuan_master:/etc/chuan/secrets/chuan_master.cred
-      sudo systemctl daemon-reload
-      sudo chuan --config /etc/chuan/chuan.toml secrets migrate --dry-run --master-key /etc/chuan/secrets/chuan_master
-      sudo chuan --config /etc/chuan/chuan.toml secrets migrate --master-key /etc/chuan/secrets/chuan_master
-      sudo systemctl restart chuan chuan-oauth-mcp
-      journalctl -u chuan -n 30 --no-pager | grep secrets
-      # 确认工作正常后删除明文 chuan_master 与各 *.bak 备份
-      ```
-- [ ] `ssh` 远端运维端到端（⚠️ 未验）：`chuan secrets set --kind ssh` 录入加密私钥 + `services.d/<node>.toml` 固定 `host_key` 指纹后，真实连一台目标机跑 `ssh(host=..., command="uptime")`，确认审批卡、`ssh-access.jsonl` 与错误指纹拒绝生效。
+- [x] `chuan` 接入 `LoadCredentialEncrypted=chuan_master:...` drop-in 与 `chuan secrets migrate`（**2026-12-01 实测通过**：
+      11 项凭据迁移成 `CHUAN_SEC_V1` 密文、解密失败 0；删明文 `chuan_master` 与 `.bak` 后 `chuan` 加载
+      `CHUAN_SEC_V1 (fingerprint=5c4f7784e5675776)`，微信与 Telegram 收发、HTTP 服务调用、OAuth MCP
+      取 token 全部正常；CLI 经 `systemd-run -p LoadCredentialEncrypted=chuan_master:...` 校验 11 项通过，98ms / 2.6M）
+- [ ] `ssh` 远端运维端到端（**2026-12-01 部分实测通过**：加密私钥写入 `secrets/ssh/<name>` + `services.d/<name>.toml`
+      固定 `host_key` 指纹后，真实连一台局域网目标机跑 `ssh(host=..., command="uptime")`，审批卡、密文私钥解密、
+      mDNS 解析与远端执行均通过；`ssh-access.jsonl` 审计抽查与故意改错 `host_key` 拒绝测试待复核）
 - [ ] `env -i` 的宿主执行看不到密钥（未验；`host`/`host_elevated` 尚未实现，见 §12）
 - [ ] Telegram 走代理可用（**部分**：收发一直正常；但没单独验证"是否经过代理"——
       `[proxy] url` 已配置，Telegram 也可能直连可达，两者无法区分）
