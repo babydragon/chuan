@@ -137,6 +137,10 @@
 > 与 `get`（清单原文，含密钥字面量时拒绝返回），两者免审批——不再需要用 `host` 只读
 > 去 cat 清单；`oauth-provider` 规程补「加权限先查 auth server 的 scopes_supported、
 > 授权页只能收窄」与「改清单前先 get」。
+> **0.4.0（正式）**：汇总 rc.1–rc.4——通道适配器协议 v1 与 Echo TUI（D44）、OAuth helper 与 OpenTunnel
+> 一键可用（D45/D48）、多通道投递（D46）、通道 5xx 退避与 `notice` 补发（D47）、OAuth 接入零运维
+> （D49：`oauth_manifest` 含只读 `list`/`get` + 后台自动续期 + `oauth-provider` 内置规程）、安装脚本提示修复。
+> 板上逐条验收仍以 `SBC-VERIFY.md` 为准。
 > **扩展机制（设计，未实现）**：通道适配器走旁路进程 + UDS（D44），OAuth 走独立 helper +
 > 中继回调 + `token_file`（D45）；内核不加插件 ABI。**协议 v1 + Echo TUI 已实现**（`adapters/echo/`）；
 > **OAuth 手动粘贴版已跑通**（DCR/PKCE/refresh/token_file，`adapters/oauth-mcp/`），
