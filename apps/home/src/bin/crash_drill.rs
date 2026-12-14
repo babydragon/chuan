@@ -76,6 +76,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match mode.as_str() {
         "run" => {
             let ws = std::env::temp_dir().join("chuan-drill-ws");
+            // 每次演练从干净的工作区开始：只清演练自己建的这个目录，
+            // 不碰 /tmp 里别的东西（以前它会在 /tmp 里越攒越久）。
+            let _ = std::fs::remove_dir_all(&ws);
             std::fs::create_dir_all(&ws)?;
             let env = BwrapEnv::new(&ws);
             let lanes = harness_kernel::Lanes::default();

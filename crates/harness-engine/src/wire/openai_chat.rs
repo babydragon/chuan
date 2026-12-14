@@ -219,9 +219,9 @@ mod image_tests {
 
     #[test]
     fn images_become_multimodal_content_on_the_last_user_message() {
-        let dir = std::env::temp_dir().join(format!("chuan-img-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let png = dir.join("a.png");
+        // `TempDir` 一 drop 就删：测试中途失败也不会在 /tmp 里留残留
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("a.png");
         std::fs::write(&png, b"\x89PNG\r\n\x1a\nfake").unwrap();
 
         let wire = OpenAiChat;
@@ -239,8 +239,6 @@ mod image_tests {
         assert_eq!(content[1]["type"], "image_url");
         let url = content[1]["image_url"]["url"].as_str().unwrap();
         assert!(url.starts_with("data:image/png;base64,"), "{url}");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

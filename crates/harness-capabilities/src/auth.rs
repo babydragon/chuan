@@ -228,13 +228,10 @@ mod tests {
     use super::*;
 
     fn secret_file(text: &str) -> SecretFile {
-        let dir = std::env::temp_dir().join(format!(
-            "chuan-auth-{}-{:?}",
-            std::process::id(),
-            text.len()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("s");
+        // 用完即焚：`SecretFile::load` 已经把内容读进内存，目录没有留着的必要。
+        // 以前用固定名 `chuan-auth-<pid>-<len>`，每跑一次测试就在 /tmp 里漏一批空目录。
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s");
         std::fs::write(&p, text).unwrap();
         SecretFile::load(&p).unwrap()
     }

@@ -18,13 +18,26 @@ fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
-fn channel(api: Arc<FakeApi>) -> Arc<WeixinChannel<FakeApi>> {
-    channel_with(vec![("u1@im.wechat", "b1@im.bot", api)], Arc::new(MemoryOffsets::default()))
+/// 每个测试独占的媒体目录：`TempDir` 一 drop 就删。
+///
+/// 以前用固定名 `chuan-test-wx-media`，跑一次就在 /tmp 里留一堆附件；
+/// 并发跑测试时还会互相覆盖。**只清自己建的那个目录**，不碰别人的。
+fn temp_media() -> tempfile::TempDir {
+    tempfile::tempdir().expect("创建临时媒体目录")
+}
+
+fn channel(api: Arc<FakeApi>, media: &std::path::Path) -> Arc<WeixinChannel<FakeApi>> {
+    channel_with(
+        vec![("u1@im.wechat", "b1@im.bot", api)],
+        Arc::new(MemoryOffsets::default()),
+        media,
+    )
 }
 
 fn channel_with(
     accounts: Vec<(&str, &str, Arc<FakeApi>)>,
     offsets: Arc<MemoryOffsets>,
+    media: &std::path::Path,
 ) -> Arc<WeixinChannel<FakeApi>> {
     let accs = accounts
         .into_iter()
@@ -34,7 +47,7 @@ fn channel_with(
         accs,
         offsets,
         WeixinConfig {
-            media_dir: std::env::temp_dir().join("chuan-test-wx-media"),
+            media_dir: media.to_path_buf(),
             stale_after_s: 300,
             cursor_key: "wx.buf".into(),
         },
@@ -68,7 +81,8 @@ async fn filters_stale_and_non_text() {
     // 纯图片：本步跳过
     api.push_items(5, "u1@im.wechat", vec![Item { kind: 2, ..Default::default() }], "ctx-img", now);
 
-    let got = collect(channel(api), 2).await;
+    let media = temp_media();
+    let got = collect(channel(api, media.path()), 2).await;
 
     assert_eq!(got.len(), 2, "只该有两条：文本 + 命令");
     assert_eq!(got[0].text.as_deref(), Some("你好"));
@@ -83,7 +97,8 @@ async fn filters_stale_and_non_text() {
 #[tokio::test]
 async fn deliver_chunks_long_text_and_requires_context() {
     let api = Arc::new(FakeApi::new());
-    let ch = channel(Arc::clone(&api));
+    let media = temp_media();
+    let ch = channel(Arc::clone(&api), media.path());
 
     // 还没有会话令牌：发不出去
     let view = || View {
@@ -122,7 +137,8 @@ async fn deliver_chunks_long_text_and_requires_context() {
 async fn session_expired_stops_the_loop() {
     let api = Arc::new(FakeApi::new());
     *api.fail.lock().unwrap() = Some("expired");
-    let ch = channel(Arc::clone(&api));
+    let media = temp_media();
+    let ch = channel(Arc::clone(&api), media.path());
 
     let (tx, _rx) = mpsc::channel(4);
     let err = tokio::time::timeout(Duration::from_secs(2), ch.run(tx, CancellationToken::new()))
@@ -133,7 +149,8 @@ async fn session_expired_stops_the_loop() {
 
 #[tokio::test]
 async fn caps_match_weixin_reality() {
-    let ch = channel(Arc::new(FakeApi::new()));
+    let media = temp_media();
+    let ch = channel(Arc::new(FakeApi::new()), media.path());
     let caps = ch.caps();
     assert!(!caps.edit, "协议不能编辑消息");
     assert!(!caps.buttons, "协议没有按钮");
@@ -151,12 +168,14 @@ async fn two_accounts_do_not_cross_talk() {
     api_b.push_text(22, "bob@im.wechat", "我是 B", "ctx-b", now);
 
     let offsets = Arc::new(MemoryOffsets::default());
+    let media = temp_media();
     let ch = channel_with(
         vec![
             ("alice@im.wechat", "botA@im.bot", Arc::clone(&api_a)),
             ("bob@im.wechat", "botB@im.bot", Arc::clone(&api_b)),
         ],
         Arc::clone(&offsets),
+        media.path(),
     );
 
     let got = collect(Arc::clone(&ch), 2).await;
@@ -186,7 +205,8 @@ async fn two_accounts_do_not_cross_talk() {
 #[tokio::test]
 async fn unknown_conversation_is_rejected() {
     let api = Arc::new(FakeApi::new());
-    let ch = channel(api);
+    let media = temp_media();
+    let ch = channel(api, media.path());
     let view = View {
         shard: 0,
         is_last: true,
@@ -206,12 +226,14 @@ async fn unknown_conversation_is_rejected() {
 async fn typing_goes_to_the_right_account() {
     let api_a = Arc::new(FakeApi::new());
     let api_b = Arc::new(FakeApi::new());
+    let media = temp_media();
     let ch = channel_with(
         vec![
             ("alice@im.wechat", "botA@im.bot", Arc::clone(&api_a)),
             ("bob@im.wechat", "botB@im.bot", Arc::clone(&api_b)),
         ],
         Arc::new(MemoryOffsets::default()),
+        media.path(),
     );
 
     ch.typing("alice@im.wechat").await.unwrap();
@@ -247,7 +269,8 @@ async fn voice_with_transcript_becomes_text() {
         now,
     );
 
-    let got = collect(channel(Arc::clone(&api)), 1).await;
+    let media = temp_media();
+    let got = collect(channel(Arc::clone(&api), media.path()), 1).await;
     assert_eq!(got.len(), 1, "有转写就该当文本收进来");
     let text = got[0].text.clone().unwrap_or_default();
     assert!(text.contains("明天记得带伞"), "{text}");
@@ -272,7 +295,8 @@ async fn voice_without_transcript_gets_a_notice() {
         now,
     );
 
-    let got = collect(channel(Arc::clone(&api)), 1).await;
+    let media = temp_media();
+    let got = collect(channel(Arc::clone(&api), media.path()), 1).await;
     assert!(got.is_empty(), "没转写就不该进模型");
 
     let sent = api.sent_texts();
@@ -288,7 +312,12 @@ async fn context_token_survives_restart() {
     // 模拟上一次运行留下的令牌（key 与 poll_account 写入的一致）
     offsets.set("wx.buf:b1@im.bot:ctx:u1@im.wechat", "ctx-old").await;
 
-    let ch = channel_with(vec![("u1@im.wechat", "b1@im.bot", Arc::clone(&api))], offsets);
+    let media = temp_media();
+    let ch = channel_with(
+        vec![("u1@im.wechat", "b1@im.bot", Arc::clone(&api))],
+        offsets,
+        media.path(),
+    );
     let view = View {
         shard: 0,
         is_last: true,
@@ -330,13 +359,20 @@ async fn inbound_media_lands_as_attachment() {
         now,
     );
 
-    let got = collect(channel(Arc::clone(&api)), 1).await;
+    let media = temp_media();
+    let got = collect(channel(Arc::clone(&api), media.path()), 1).await;
     assert_eq!(got.len(), 1, "纯图片也要进模型");
     assert_eq!(got[0].kind, InboundKind::Media);
     assert_eq!(got[0].text.as_deref(), Some(""));
     assert_eq!(got[0].attachments.len(), 1);
     assert_eq!(got[0].attachments[0].mime, "image/png", "mime 靠文件头猜");
-    assert!(got[0].attachments[0].path.contains("chuan-test-wx-media"));
+    let saved = std::path::Path::new(&got[0].attachments[0].path);
+    assert!(
+        saved.starts_with(media.path()),
+        "附件应落在本测试的媒体目录里：{}",
+        saved.display()
+    );
+    assert!(saved.exists(), "附件要真的落盘");
 }
 
 /// 入站 PDF：文件名保留，mime 认成 application/pdf（打印/解析都靠这个）。
@@ -366,7 +402,8 @@ async fn inbound_pdf_keeps_name_and_mime() {
         now_ms(),
     );
 
-    let got = collect(channel(Arc::clone(&api)), 1).await;
+    let media = temp_media();
+    let got = collect(channel(Arc::clone(&api), media.path()), 1).await;
     assert_eq!(got.len(), 1);
     let a = &got[0].attachments[0];
     assert_eq!(a.name, "成绩单.pdf");
@@ -377,14 +414,14 @@ async fn inbound_pdf_keeps_name_and_mime() {
 #[tokio::test]
 async fn send_file_uploads_then_sends_item() {
     let api = Arc::new(FakeApi::new());
-    let ch = channel(Arc::clone(&api));
+    let media = temp_media();
+    let ch = channel(Arc::clone(&api), media.path());
 
     // 先收一条消息拿到 context_token
     api.push_text(1, "u1@im.wechat", "在吗", "ctx-1", now_ms());
     let _ = collect(Arc::clone(&ch), 1).await;
 
-    let dir = std::env::temp_dir().join("chuan-wx-sendfile-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = media.path();
     let png = dir.join("a.png");
     std::fs::write(&png, [0x89, b'P', b'N', b'G', 0, 0]).unwrap();
     let pdf = dir.join("b.pdf");

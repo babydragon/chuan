@@ -17,3 +17,6 @@ tokio-util = { workspace = true }
 base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 futures-util = "0.3"
+
+[dev-dependencies]
+tempfile = "3"

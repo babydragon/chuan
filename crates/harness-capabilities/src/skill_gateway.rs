@@ -244,17 +244,16 @@ mod tests {
         let mut svc = service("velop");
         svc.expose_to_skills = false;
         let http = HttpServiceTool::new(vec![svc], "/tmp/gw-test.log").unwrap();
-        let dir = std::env::temp_dir().join(format!("chuan-gw-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        // `TempDir` 一 drop 就删：断言失败也不会在 /tmp 里留残留
+        let dir = tempfile::tempdir().unwrap();
         let err = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(GatewaySession::start(http, &["velop".into()], dir.to_str().unwrap()))
+            .block_on(GatewaySession::start(http, &["velop".into()], dir.path().to_str().unwrap()))
             .err()
             .unwrap();
         assert!(err.contains("expose_to_skills"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -35,6 +35,14 @@ fn update(id: i64, user: i64, text: &str, age_s: i64) -> Update {
     }
 }
 
+/// 每个测试独占一个媒体目录：`TempDir` 一 drop 就删。
+///
+/// 以前用固定名 `chuan-test-media`，跑一次就在 /tmp 里留文件，并发跑测试还会互相踩。
+/// **只删自己建的这个目录**，不碰别人的。
+fn temp_media() -> tempfile::TempDir {
+    tempfile::tempdir().expect("创建临时媒体目录")
+}
+
 async fn run_collect(api: Arc<FakeApi>, cfg: TelegramConfig, expect: usize) -> Vec<Inbound> {
     let offsets = Arc::new(MemoryOffsets::default());
     let ch = TelegramChannel::new(Arc::clone(&api), Arc::clone(&offsets) as _, cfg);
@@ -63,8 +71,9 @@ async fn filters_stale_and_keeps_commands() {
     api.push_update(update(4, 42, "/status", 0));    // 命令
 
     // 授权不在这里做（D26：白名单只在 actor 校验），通道只负责新鲜度与解析
+    let media = temp_media();
     let cfg = TelegramConfig {
-        media_dir: std::env::temp_dir().join("chuan-test-media"),
+        media_dir: media.path().to_path_buf(),
         stale_after_s: 300,
     };
     let got = run_collect(api, cfg, 2).await;
@@ -81,11 +90,12 @@ async fn persists_offset() {
     let api = Arc::new(FakeApi::new());
     api.push_update(update(7, 42, "a", 0));
     let offsets = Arc::new(MemoryOffsets::default());
+    let media = temp_media();
     let ch = TelegramChannel::new(
         Arc::clone(&api),
         Arc::clone(&offsets) as _,
         TelegramConfig {
-            media_dir: std::env::temp_dir().join("chuan-test-media"),
+            media_dir: media.path().to_path_buf(),
             stale_after_s: 300,
         },
     );
@@ -105,8 +115,9 @@ async fn survives_rate_limit() {
     let api = Arc::new(FakeApi::new());
     *api.rate_limit_once.lock().unwrap() = Some(10);
     api.push_update(update(1, 42, "after-429", 0));
+    let media = temp_media();
     let cfg = TelegramConfig {
-        media_dir: std::env::temp_dir().join("chuan-test-media"),
+        media_dir: media.path().to_path_buf(),
         stale_after_s: 300,
     };
     let got = run_collect(Arc::clone(&api), cfg, 1).await;
@@ -275,11 +286,12 @@ fn _view(_: View, _: Block) {}
 async fn sends_files_and_images() {
     use harness_kernel::Channel;
     let api = std::sync::Arc::new(FakeApi::new());
+    let media = temp_media();
     let ch = TelegramChannel::new(
         std::sync::Arc::clone(&api),
         std::sync::Arc::new(MemoryOffsets::default()),
         TelegramConfig {
-            media_dir: std::env::temp_dir().join("chuan-test-media"),
+            media_dir: media.path().to_path_buf(),
             stale_after_s: 300,
         },
     );
@@ -308,11 +320,12 @@ async fn survives_bad_gateway_while_polling() {
     api.push_update(update(1, 42, "after-502", 0));
 
     let offsets = Arc::new(MemoryOffsets::default());
+    let media = temp_media();
     let ch = TelegramChannel::new(
         Arc::clone(&api),
         offsets as _,
         TelegramConfig {
-            media_dir: std::env::temp_dir().join("chuan-test-media"),
+            media_dir: media.path().to_path_buf(),
             stale_after_s: 300,
         },
     );
