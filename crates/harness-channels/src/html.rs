@@ -292,9 +292,116 @@ pub fn to_html(raw: &str) -> String {
     out.trim_end_matches('\n').to_owned()
 }
 
+/// 平台计费单位：UTF-16 码元（Telegram 的 4096 就是这个口径）。
+pub fn units(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// 取前 `n` 个 UTF-16 码元；尽量在行边界收口（避免把半行切得莫名其妙）。
+fn take_units(s: &str, n: usize) -> String {
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (i, c) in s.char_indices() {
+        let u = c.len_utf16();
+        if used + u > n {
+            break;
+        }
+        used += u;
+        end = i + c.len_utf8();
+    }
+    if end == 0 {
+        return String::new();
+    }
+    let head = &s[..end];
+    if end < s.len() {
+        if let Some(pos) = head.rfind('\n') {
+            if pos + 1 > end / 2 {
+                return head[..pos + 1].to_owned();
+            }
+        }
+    }
+    head.to_owned()
+}
+
+/// 把原文转成**不超过** `limit` 个 UTF-16 码元的 HTML。
+///
+/// 排版只会变长（转义 `& < >`、加标签、给表格补空格），所以只能"先编码再量"：
+/// 超了就按实测比例缩短原文再来一次。返回 `(正文, 是否截断)`。
+///
+/// 这是通道侧的**兜底**：渲染器已经按 `Caps::max_text` 分过片，
+/// 但排版膨胀只有通道自己知道，这里是"绝不因超长而 400"的那道闸。
+pub fn to_html_within(raw: &str, limit: usize) -> (String, bool) {
+    let limit = limit.max(64);
+    let total = units(raw);
+    let mut cap = total;
+    for _ in 0..6 {
+        let cut = take_units(raw, cap);
+        let html = to_html(&cut);
+        let used = units(&html);
+        if used <= limit {
+            let truncated = units(&cut) < total;
+            return (html, truncated);
+        }
+        // 按实测比例回退，再留 5% 余量；至少缩一点，保证收敛
+        let next = cap.saturating_mul(limit) / used.max(1);
+        let next = next.saturating_sub(next / 20);
+        cap = if next < cap { next.max(8) } else { cap.saturating_sub(32) };
+        if cap < 8 {
+            break;
+        }
+    }
+    // 兜底：只留极短原文。转义最坏 4 倍，`limit / 8` 一定放得下。
+    // 并且不切断 `&amp;` 这类实体（半截实体会让 Telegram 报 parse 错误）。
+    let mut html = escape(&take_units(raw, (limit / 8).max(8)));
+    while let Some(i) = html.rfind('&') {
+        if html[i..].contains(';') {
+            break;
+        }
+        html.truncate(i);
+    }
+    (html, true)
+}
+
+/// 把原文切成若干段，使**每段格式化之后**都不超过 `limit` 个 UTF-16 码元。
+///
+/// 用于"没有编辑能力 / 只能一条条发"的场景：宁可多发几条，也不丢尾巴。
+/// 返回的是可直接发送的正文（已按 `markdown` 决定是否转 HTML）。
+pub fn encode_within(raw: &str, limit: usize, markdown: bool) -> Vec<String> {
+    let limit = limit.max(64);
+    let mut out = Vec::new();
+    let mut rest = raw;
+    while !rest.is_empty() {
+        // 先按"原文 = 上限"粗切，再按编码后的实测长度回退
+        let mut cap = take_units(rest, limit);
+        if cap.is_empty() {
+            break;
+        }
+        loop {
+            let encoded = if markdown { to_html(&cap) } else { cap.clone() };
+            let used = units(&encoded);
+            if used <= limit {
+                break;
+            }
+            let n = units(&cap);
+            if n <= 8 {
+                break; // 已经缩到极限，剩下的交给调用方（不会真的超）
+            }
+            let next = n.saturating_mul(limit) / used.max(1);
+            let next = next.saturating_sub(next / 20).max(8);
+            cap = take_units(&cap, next);
+        }
+        let body = if markdown { to_html(&cap) } else { cap.clone() };
+        out.push(body);
+        rest = &rest[cap.len()..];
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
 /// 按原始文本分片；跨片的代码围栏自动收尾与重开。
-pub fn split_markdown(raw: &str, cap: usize) -> Vec<String> {
-    let cap = cap.max(8);
+pub fn split_markdown(raw: &str, cap: usize) -> Vec<String> {    let cap = cap.max(8);
     let mut shards = Vec::new();
     let mut cur = String::new();
     let mut fence: Option<String> = None;
@@ -412,5 +519,46 @@ mod tests {
         let shards = split_markdown(raw, 12);
         assert!(shards.len() >= 2);
         assert!(shards[0].ends_with('\n'));
+    }
+
+    /// 排版会变长：`&` 转义成 `&amp;` 是 5 倍。通道必须按**编码后的长度**兜底，
+    /// 否则 Telegram 报 400 `message is too long`，整条回复只剩"没能送到"。
+    #[test]
+    fn to_html_within_respects_limit() {
+        let raw = "&".repeat(4000);
+        let (html, cut) = to_html_within(&raw, 500);
+        assert!(units(&html) <= 500, "编码后 {} 码元", units(&html));
+        assert!(cut);
+        assert!(!html.ends_with('&'), "不能留半截实体");
+        assert!(!html.ends_with("&am"), "不能留半截实体");
+    }
+
+    #[test]
+    fn to_html_within_keeps_short_text_intact() {
+        let (html, cut) = to_html_within("**粗** 与 `code`", 4096);
+        assert_eq!(html, "<b>粗</b> 与 <code>code</code>");
+        assert!(!cut);
+    }
+
+    /// 表格会被补空格，编码后比原文长得多：按原文切会撑破上限。
+    #[test]
+    fn encode_within_measures_after_encoding() {
+        let raw = "| 房间 | 判据 | 上限 | 下限 |\n|---|---|---|---|\n\
+                   | 儿童房 | 小米温度计 | 21.0℃ | 20.0℃ |\n"
+            .repeat(40);
+        let parts = encode_within(&raw, 600, true);
+        assert!(parts.len() > 1, "应拆成多条");
+        for p in &parts {
+            assert!(units(p) <= 600, "单片 {} 码元超限", units(p));
+        }
+        let joined: String = parts.concat();
+        assert_eq!(joined.matches("儿童房").count(), 40, "内容不能丢");
+    }
+
+    #[test]
+    fn encode_within_plain_mode_is_lossless() {
+        let raw = "第一段\n第二段\n".repeat(50);
+        let parts = encode_within(&raw, 100, false);
+        assert_eq!(parts.concat(), raw);
     }
 }

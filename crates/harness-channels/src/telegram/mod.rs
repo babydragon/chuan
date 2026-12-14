@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::html::to_html;
+use crate::html::{encode_within, to_html, to_html_within};
 use crate::media::save_media;
 use crate::view::render_plain;
 use api::{Api, ApiError};
@@ -217,17 +217,40 @@ impl<A: Api + 'static> Channel for TelegramChannel<A> {
 
     async fn deliver(&self, conversation: &str, view: View) -> Result<MsgRef, ChannelError> {
         let chat: i64 = conversation.parse().map_err(|_| ChannelError::BadRequest("bad chat".into()))?;
-        let body = if self.caps.markdown { to_html(&render_plain(&view)) } else { render_plain(&view) };
-        if view.buttons.is_empty() {
-            self.api.send_message(chat, &body, self.caps.markdown).await.map_err(map_err)
-        } else {
-            let rows: Vec<Vec<(String, String)>> = view
-                .buttons
+        let plain = render_plain(&view);
+        if plain.trim().is_empty() {
+            // 空正文没法发（Telegram 会报 "message text is empty"）
+            return Ok(MsgRef::default());
+        }
+        // 正文：排版后还会变长（转义、标签、表格补空格），渲染器的分片是按
+        // 纯文本估的。这里按"编码后确实放得下"再切一次：宁可多发一条，也不丢尾巴
+        // （2026-12-14 事故：定稿超 4096，Telegram 400，整条回复只剩"没能送到"）。
+        let parts = encode_within(&plain, self.caps.max_text, self.caps.markdown);
+        let total = parts.len();
+        if total > 1 {
+            tracing::warn!(
+                parts = total,
+                limit = self.caps.max_text,
+                "单条消息排版后仍超限，已自动拆条发送"
+            );
+        }
+        let rows = || -> Vec<Vec<(String, String)>> {
+            view.buttons
                 .iter()
                 .map(|row| row.iter().map(|b| (b.label.clone(), b.data.clone())).collect())
-                .collect();
-            self.api.send_card(chat, &body, &rows).await.map_err(map_err)
+                .collect()
+        };
+        let mut last = MsgRef::default();
+        for (i, part) in parts.into_iter().enumerate() {
+            // 按钮只挂最后一条：分片中间挂键盘会把对话切成两截
+            let is_last = i + 1 == total;
+            last = if is_last && !view.buttons.is_empty() {
+                self.api.send_card(chat, &part, &rows()).await.map_err(map_err)?
+            } else {
+                self.api.send_message(chat, &part, self.caps.markdown).await.map_err(map_err)?
+            };
         }
+        Ok(last)
     }
 
     async fn update(
@@ -237,7 +260,17 @@ impl<A: Api + 'static> Channel for TelegramChannel<A> {
         view: View,
     ) -> Result<EditOutcome, ChannelError> {
         let chat: i64 = conversation.parse().map_err(|_| ChannelError::BadRequest("bad chat".into()))?;
-        let body = if self.caps.markdown { to_html(&render_plain(&view)) } else { render_plain(&view) };
+        let plain = render_plain(&view);
+        // 编辑不能拆条：超限就截断。这只是流式预览，下一拍会用最新快照重画，
+        // 所以"少显示一点"远好于整个编辑被 400 拒掉、界面卡在半截。
+        let (body, cut) = if self.caps.markdown {
+            to_html_within(&plain, self.caps.max_text)
+        } else {
+            (plain, false)
+        };
+        if cut {
+            tracing::warn!(limit = self.caps.max_text, "流式预览超限，已截断本拍");
+        }
         let res = if !view.buttons.is_empty() {
             let rows: Vec<Vec<(String, String)>> = view
                 .buttons

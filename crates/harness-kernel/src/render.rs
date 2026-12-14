@@ -11,7 +11,18 @@ use crate::view::{
 };
 
 const MAX_TOOL_LINES: usize = 8;
+/// 终稿保留的工具行上限。流式只要"看得出在干嘛"，终稿要完整，
+/// 但**必须有界**：几十条工具各占一行，会直接把首片正文挤出平台上限
+/// （2026-12-14 事故：21+ 条更早的工具调用 + 3584 字正文，首片 ≈ 5500 字，
+/// Telegram 400 `message is too long`，整条回复变成"没能送到"）。
+const MAX_FINAL_TOOL_LINES: usize = 12;
 const REASONING_TAIL: usize = 120;
+/// 给通道排版留的余量（百分比）。排版只会变长：HTML 转义（`&` → `&amp;`）、
+/// 标签、表格补空格。渲染器只按纯文本计长，所以必须先把这块预扣掉，
+/// 否则定稿最后一步 edit 会顶破平台上限。
+const FORMAT_RESERVE_PCT: usize = 20;
+/// 正文最低额度：工具轨迹再长，也不许把正文挤到看不见。
+const MIN_BODY_UNITS: usize = 256;
 /// 被限流时最多挡多久：窗口再长也不该让渲染永远停摆，终稿另有兜底重发
 const MAX_SEND_DEFER_MS: i64 = 60_000;
 
@@ -87,37 +98,74 @@ impl TurnRenderer {
         }
     }
 
-    fn compose(&self, truncate: bool) -> Vec<Block> {
+    /// 通道排版之后仍然放得下的**纯文本**额度（UTF-16 码元）。
+    fn soft_limit(&self) -> usize {
+        let total = self.caps.max_text.max(64);
+        (total - total * FORMAT_RESERVE_PCT / 100).max(total / 2)
+    }
+
+    /// 非正文块：状态行、推理尾、工具轨迹。
+    ///
+    /// 工具轨迹**从新到旧**填：预算不够时先丢最早的几行，正文比过程值钱。
+    /// 返回的块总长不会超过 `budget`（除单行本身超限的极端情况）。
+    fn head_blocks(
+        &self,
+        status: Option<String>,
+        reasoning: Option<String>,
+        tools: &[ToolEntry],
+        max_lines: usize,
+        budget: usize,
+    ) -> Vec<Block> {
         let mut blocks = Vec::new();
-
-        if let Some(s) = &self.status {
-            blocks.push(Block::Paragraph(s.clone()));
+        let mut used = 0usize;
+        if let Some(s) = status {
+            used += units(&s) + 1;
+            blocks.push(Block::Paragraph(s));
+        }
+        if let Some(r) = reasoning {
+            let line = format!("💭 {r}");
+            used += units(&line) + 1;
+            blocks.push(Block::Paragraph(line));
         }
 
-        // 还没开始出字时，展示推理尾部（让人看到"在想什么"）
-        if self.text.is_empty() && !self.reasoning.is_empty() {
-            let tail = tail_chars(&self.reasoning, REASONING_TAIL);
-            blocks.push(Block::Paragraph(format!("💭 {tail}")));
+        // "…（另有 N 条更早的工具调用）"这一行也要占地方
+        const NOTE_UNITS: usize = 48;
+        let mut start = tools.len().saturating_sub(max_lines);
+        while start < tools.len()
+            && used
+                + NOTE_UNITS
+                + tools[start..].iter().map(|t| blocks_units(&[self.tool_line(t)])).sum::<usize>()
+                > budget
+        {
+            start += 1;
         }
-
-        let overflow = self.tools.len().saturating_sub(MAX_TOOL_LINES);
-        if overflow > 0 {
-            blocks.push(Block::Paragraph(format!("…（另有 {overflow} 条更早的工具调用）")));
+        if start > 0 {
+            blocks.push(Block::Paragraph(format!("…（另有 {start} 条更早的工具调用）")));
         }
-        for t in self.tools.iter().skip(overflow) {
+        for t in &tools[start..] {
             blocks.push(self.tool_line(t));
         }
+        blocks
+    }
 
-        if !self.text.is_empty() {
-            let body = if truncate {
-                let overhead = self.status.as_ref().map(|s| s.chars().count() + 2).unwrap_or(0)
-                    + MAX_TOOL_LINES * 60
-                    + 64;
-                let cap = self.caps.max_text.saturating_sub(overhead).max(200);
-                tail_chars(&self.text, cap)
-            } else {
-                self.text.clone()
-            };
+    fn compose(&self, truncate: bool) -> Vec<Block> {
+        let soft = self.soft_limit();
+        let has_text = !self.text.is_empty();
+        // 正文还没出字时才展示推理尾部（让人看到"在想什么"）
+        let reasoning = if has_text || self.reasoning.is_empty() {
+            None
+        } else {
+            Some(tail_units(&self.reasoning, REASONING_TAIL))
+        };
+        // 有正文就先给它留一块：否则工具行会把正文挤成半句
+        let head_budget = if has_text { soft.saturating_sub(MIN_BODY_UNITS) } else { soft };
+        let mut blocks =
+            self.head_blocks(self.status.clone(), reasoning, &self.tools, MAX_TOOL_LINES, head_budget);
+
+        if has_text {
+            let cap = soft.saturating_sub(blocks_units(&blocks)).max(MIN_BODY_UNITS);
+            let body =
+                if truncate { tail_units(&self.text, cap) } else { self.text.clone() };
             blocks.push(Block::Paragraph(body));
         }
         blocks
@@ -141,13 +189,45 @@ fn format_duration(ms: u64) -> String {
     }
 }
 
-fn tail_chars(s: &str, cap: usize) -> String {
-    let count = s.chars().count();
-    if count <= cap {
+/// 通道计费单位 = UTF-16 码元。Telegram 的 4096 就是这个口径。
+///
+/// 按 Rust 的 `char` 数计会低估：emoji 等非 BMP 字符在 UTF-16 里占 2 个。
+fn units(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// 一组块落到纯文本后的大致单位数（通道还要再加排版开销，见 `FORMAT_RESERVE_PCT`）。
+fn blocks_units(blocks: &[Block]) -> usize {
+    blocks
+        .iter()
+        .map(|b| match b {
+            Block::Paragraph(t) => units(t) + 1,
+            Block::Code { text, .. } => units(text) + 8,
+            Block::Image { alt, .. } => units(alt) + 8,
+            Block::Divider => 4,
+            Block::ToolCall { name, preview, .. } => units(name) + units(preview) + 4,
+        })
+        .sum()
+}
+
+/// 取尾部（保留最新的内容），按 UTF-16 码元计。
+fn tail_units(s: &str, cap: usize) -> String {
+    let cap = cap.saturating_sub(1);
+    let total = units(s);
+    if total <= cap {
         return s.to_owned();
     }
-    let start = count - cap;
-    format!("…{}", s.chars().skip(start).collect::<String>())
+    let skip = total - cap;
+    let mut seen = 0usize;
+    let mut start = 0usize;
+    for (i, c) in s.char_indices() {
+        if seen >= skip {
+            start = i;
+            break;
+        }
+        seen += c.len_utf16();
+    }
+    format!("…{}", &s[start..])
 }
 
 impl Renderer for TurnRenderer {
@@ -163,8 +243,8 @@ impl Renderer for TurnRenderer {
                 }
                 crate::driver::StreamEvent::ReasoningDelta(r) => {
                     self.reasoning.push_str(&r);
-                    if self.reasoning.chars().count() > 2000 {
-                        self.reasoning = tail_chars(&self.reasoning, 2000);
+                    if units(&self.reasoning) > 2000 {
+                        self.reasoning = tail_units(&self.reasoning, 2000);
                     }
                 }
                 crate::driver::StreamEvent::Restarted => {
@@ -313,12 +393,18 @@ impl Renderer for TurnRenderer {
                 head.push(Block::Paragraph("⛔ 没有权限执行，已停止".into()));
             }
         }
-        for t in &tools {
-            head.push(self.tool_line(t));
-        }
+        let soft = self.soft_limit();
+        // 终稿的工具轨迹同样有界：几十行会把首片正文挤出去，整条回复直接发不出去
+        let tool_head =
+            self.head_blocks(None, None, &tools, MAX_FINAL_TOOL_LINES, soft.saturating_sub(MIN_BODY_UNITS));
+        head.extend(tool_head);
 
-        let cap = self.caps.max_text.saturating_sub(512).max(512);
-        let shards = split_text(&text, cap);
+        let head_used = blocks_units(&head);
+        let footer_cost = self.footer.as_ref().map(|f| units(f) + 1).unwrap_or(0);
+        // 首片驮工具轨迹，其余片不驮；最后一片还要留小注的位置
+        let first_cap = soft.saturating_sub(head_used + footer_cost).max(MIN_BODY_UNITS);
+        let rest_cap = soft.saturating_sub(footer_cost).max(MIN_BODY_UNITS);
+        let shards = split_units(&text, first_cap, rest_cap);
         let total = shards.len().max(1);
         let mut actions = Vec::new();
 
@@ -372,28 +458,63 @@ impl Renderer for TurnRenderer {
     }
 }
 
-fn split_text(text: &str, cap: usize) -> Vec<String> {
-    let cap = cap.max(1);
-    let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() {
+/// 按 UTF-16 码元分片。首片可用 `first_cap`（要驮工具轨迹），其余用 `rest_cap`。
+///
+/// 优先在行边界切，单行超限才硬切——每片都能独立格式化，标签天然闭合。
+fn split_units(text: &str, first_cap: usize, rest_cap: usize) -> Vec<String> {
+    if text.is_empty() {
         return Vec::new();
     }
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let end = (i + cap).min(chars.len());
-        let mut cut = end;
-        if end < chars.len() {
-            if let Some(pos) = chars[i..end].iter().rposition(|c| *c == '\n') {
-                if pos > cap / 2 {
-                    cut = i + pos + 1;
-                }
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_units = 0usize;
+
+    for line in text.split_inclusive('\n') {
+        let mut rest = line;
+        while !rest.is_empty() {
+            let cap = if out.is_empty() { first_cap } else { rest_cap };
+            let room = cap.saturating_sub(cur_units);
+            let need = units(rest);
+            if need <= room {
+                cur.push_str(rest);
+                cur_units += need;
+                break;
             }
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+                cur_units = 0;
+                continue;
+            }
+            // 单行本身就超限：硬切，保证每片都能发出去
+            let (head, tail) = split_at_units(rest, cap.max(1));
+            out.push(head);
+            rest = tail;
         }
-        out.push(chars[i..cut].iter().collect());
-        i = cut;
+    }
+    if !cur.is_empty() {
+        out.push(cur);
     }
     out
+}
+
+/// 在 UTF-16 码元预算处切一刀，返回 `(前缀, 剩余)`；前缀非空。
+fn split_at_units(s: &str, n: usize) -> (String, &str) {
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (i, c) in s.char_indices() {
+        let u = c.len_utf16();
+        if used + u > n {
+            break;
+        }
+        used += u;
+        end = i + c.len_utf8();
+    }
+    if end == 0 {
+        // 预算小于单个字符（1 个码元的预算碰上 emoji）：至少吃掉一个字符，保证前进
+        let c = s.chars().next().unwrap_or_default();
+        end = c.len_utf8();
+    }
+    (s[..end].to_owned(), &s[end..])
 }
 
 /// 一次落地的结果：`Deferred` 表示"这一拍没送到，稍后按 `retry_after_ms` 再来"。
@@ -747,5 +868,73 @@ mod tests {
         r.push(RenderEvent::Stream(StreamEvent::TextDelta("行\n".repeat(400))));
         let actions = r.finish(RunStatus::Done);
         assert!(actions.len() > 1, "长文本必须分片");
+    }
+
+    fn views(actions: &[RenderAction]) -> Vec<&View> {
+        actions
+            .iter()
+            .map(|a| match a {
+                RenderAction::Send(v) | RenderAction::Edit(v) => v,
+                RenderAction::None => panic!("finish 不该返回 None"),
+            })
+            .collect()
+    }
+
+    /// 2026-12-14 事故回归：几十条工具轨迹 + 长正文。
+    ///
+    /// 旧实现把**全部**工具行塞进首片，正文预算却固定 `max_text - 512`，
+    /// 首片实测 ≈ 5500 字 → Telegram 400 `message is too long` →
+    /// 整条回复变成"没能送到"。现在每片都必须落在通道预算内。
+    #[test]
+    fn final_shards_fit_channel_limit_with_many_tools() {
+        let mut r = TurnRenderer::new(Caps { max_text: 4096, ..caps() });
+        for i in 0..40 {
+            let call = CallId(format!("c{i}"));
+            r.push(RenderEvent::Stream(StreamEvent::ToolStarted {
+                call: call.clone(),
+                name: "http".into(),
+                preview: "{\"body\":{\"actions\":[{\"action\":\"climate.set_hvac_mode\",\"data\":{}}".into(),
+            }));
+            r.push(RenderEvent::Stream(StreamEvent::ToolFinished {
+                call,
+                ok: true,
+                preview: "{\"ok\":true}".into(),
+            }));
+        }
+        r.replace_text("长结论。".repeat(800));
+        let actions = r.finish(RunStatus::Done);
+        let vs = views(&actions);
+        assert!(vs.len() > 1, "长正文应分片");
+        let limit = r.soft_limit();
+        for v in &vs {
+            let used = blocks_units(&v.blocks);
+            assert!(used <= limit + 32, "单片超预算: {used} > {limit}");
+        }
+        // 工具轨迹有界，且没有把正文挤掉
+        let first = vs[0];
+        let tool_lines = first
+            .blocks
+            .iter()
+            .filter(|b| matches!(b, Block::ToolCall { .. }))
+            .count();
+        assert!(tool_lines <= MAX_FINAL_TOOL_LINES, "终稿工具行应封顶: {tool_lines}");
+        assert!(
+            first.blocks.iter().any(|b| matches!(b, Block::Paragraph(t) if t.contains("长结论"))),
+            "首片必须还有正文"
+        );
+    }
+
+    /// 长度按 UTF-16 码元计：一个 emoji 占 2，按 `char` 数会低估一倍。
+    #[test]
+    fn emoji_counts_as_two_units() {
+        let mut r = TurnRenderer::new(Caps { max_text: 2000, ..caps() });
+        r.replace_text("😀".repeat(1900));
+        let actions = r.finish(RunStatus::Done);
+        let vs = views(&actions);
+        assert!(vs.len() >= 3, "3800 码元 / 1600 预算 至少 3 片，实际 {}", vs.len());
+        let limit = r.soft_limit();
+        for v in &vs {
+            assert!(blocks_units(&v.blocks) <= limit + 32);
+        }
     }
 }

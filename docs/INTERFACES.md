@@ -19,7 +19,7 @@
 ```rust
 pub struct Caps {
     pub edit: bool, pub buttons: bool, pub markdown: bool,
-    pub max_text: usize, pub media: MediaCaps,
+    pub max_text: usize,               // 最终 payload 上限：UTF-16 码元，含排版标记（见本节末条）
     pub min_edit_interval_ms: u32,     // TG 2500：1s 持续约 3 分钟会被洪水控制（板上实测 retry_after 169–181s）
 }
 
@@ -408,6 +408,10 @@ pub trait Renderer: Send {
 - 分片：`View.shard` / `View.is_last`；**只有最后一片参与后续 edit**，按钮只挂最后一片。
 - 降级：`caps.markdown == false` → 纯文本；`caps.edit == false` → 只在 `finish` 时 `Send`。
 - **格式化归通道**：Renderer 只产出 `Block`，Telegram 通道负责 `markdown-lite → HTML`（`DECISIONS.md` D13）；长文本先按原始文本分片再逐片格式化，保证每片标签天然闭合。
+- **长度口径与两道闸**（`DECISIONS.md` D52）：
+  - `Caps::max_text` 是**最终 payload** 的上限，单位是 **UTF-16 码元**（Telegram 的 4096 就是这个口径；按 `char` 会低估 emoji），且**包含排版标记**。
+  - Renderer 按"通道上限 − 排版余量（20%）− 其它块实测开销"分片；**工具轨迹必须有界**（流式 8 行 / 终稿 12 行），且先给正文留 `MIN_BODY_UNITS`——首片不许再出现"几十行工具把正文挤出去"。
+  - 通道负责**发之前再量一次**：排版只会变长（转义 `& < >`、标签、表格补空格），超限就回退重切。`deliver` **拆条发送、不丢尾巴**；`update`（流式预览）**截断并 warn**——下一拍会重画，绝不让 400 把预览打死。
 
 ```rust
 pub struct View { pub shard: u16, pub is_last: bool,

@@ -217,6 +217,56 @@ async fn long_final_text_is_split() {
     assert!(sent.iter().all(|(_, t)| t.chars().count() <= 4096));
 }
 
+/// 定稿在**排版之后**超限时，通道要拆条发，不能整条丢掉。
+/// 事故：表格 + 转义把首片撑到 4096 以上，Telegram 400，用户只看到"没能送到"。
+#[tokio::test]
+async fn overlong_final_is_split_not_dropped() {
+    let api = Arc::new(FakeApi::new());
+    let offsets = Arc::new(MemoryOffsets::default());
+    let ch = TelegramChannel::new(Arc::clone(&api), offsets as _, TelegramConfig::default());
+    let mut renderer = TurnRenderer::new(Caps { max_text: 4096, ..Caps::default() });
+
+    let rows = "| 房间 | 判据 | 上限 |\n|---|---|---|\n| 儿童房 | a&b | 21.0℃ |\n".repeat(150);
+    renderer.replace_text(rows);
+    let actions = renderer.finish(harness_kernel::RunStatus::Done);
+    for a in actions {
+        harness_kernel::apply_action(&ch, "1000", &mut renderer, a).await.unwrap();
+    }
+    let sent = api.sent.lock().unwrap();
+    assert!(sent.len() >= 2, "超长定稿应拆条，实际 {} 条", sent.len());
+    for (_, t) in sent.iter() {
+        let used = t.encode_utf16().count();
+        assert!(used <= 4096, "单条 {used} 码元超过 Telegram 上限");
+    }
+    let joined: String = sent.iter().map(|(_, t)| t.as_str()).collect();
+    assert_eq!(joined.matches("儿童房").count(), 150, "拆条不能丢内容");
+}
+
+/// 编辑（流式预览）不能拆条：超限时截断并照常成功，绝不能让 400 把预览打死。
+#[tokio::test]
+async fn overlong_edit_is_truncated_not_rejected() {
+    let api = Arc::new(FakeApi::new());
+    let offsets = Arc::new(MemoryOffsets::default());
+    let ch = TelegramChannel::new(Arc::clone(&api), offsets as _, TelegramConfig::default());
+
+    // 直接构造超限视图，绕开渲染器的截断，单测通道自己的兜底
+    let view = View {
+        shard: 0,
+        is_last: true,
+        blocks: vec![Block::Paragraph("字".repeat(5000))],
+        status: None,
+        buttons: Vec::new(),
+    };
+    let outcome = ch
+        .update("1000", &harness_kernel::MsgRef("100".into()), view)
+        .await
+        .unwrap();
+    assert_eq!(outcome, harness_kernel::EditOutcome::Edited);
+    let edited = api.edited.lock().unwrap();
+    assert_eq!(edited.len(), 1);
+    assert!(edited[0].1.encode_utf16().count() <= 4096, "编辑正文必须落在上限内");
+}
+
 #[allow(dead_code)]
 fn _view(_: View, _: Block) {}
 
