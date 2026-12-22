@@ -147,6 +147,9 @@
 > **0.5.0（正式）**：汇总 rc.1–rc.3——安全加固 S1–S10、统一主密钥落盘加密与 `chuan secrets` CLI（D50）、
 > 纯 Rust SSH 客户端与远端运维（D51）、未知工具自纠与 `service` 内置规程、长消息按 UTF-16 预算并拆条投递（D52）。
 > 板上逐条验收仍以 `SBC-VERIFY.md` 为准。
+> **0.6.0-rc.1**：长期记忆整理（D53）——新增只读工具 `memory_list`（严格按家庭 + 当前用户个人 scope 查询）、
+> `remember` 支持 `replaces` 在事务内原子删除旧条目并写入合并结论（允许个人提升为家庭，禁止降级与跨用户合并）、
+> `/facts` 与 system 注入标注 `[家庭]`/`[个人]`、主人指令 `/curate` 触发模型回顾整理记忆。
 > **扩展机制（设计，未实现）**：通道适配器走旁路进程 + UDS（D44），OAuth 走独立 helper +
 > 中继回调 + `token_file`（D45）；内核不加插件 ABI。**协议 v1 + Echo TUI 已实现**（`adapters/echo/`）；
 > **OAuth 手动粘贴版已跑通**（DCR/PKCE/refresh/token_file，`adapters/oauth-mcp/`），
