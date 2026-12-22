@@ -25,7 +25,7 @@ use harness_capabilities::{
     HttpServiceTool, InstallTool, KeepTool, McpCallTool, McpHub,
     KbFileTool, KbForgetTool, KbIngestTool, KbListTool, KbOutlineSetTool, KbOutlineTool,
     KbReadTool, KbSearchTool, KbSelectTool, PublishPlaybookTool, RollbackPlaybookTool,
-    NetLogTool, OauthManifestTool, PlaybookTool, PublishSkillTool, ReadTool, RememberTool, RemindersTool, RemindTool,
+    NetLogTool, MemoryListTool, OauthManifestTool, PlaybookTool, PublishSkillTool, ReadTool, RememberTool, RemindersTool, RemindTool,
     RoleTool,
     RollbackSkillTool, RunSkillTool, SandboxProfile, SendFileTool, ServiceTool, SkillCatalog, SshTool, SysTool, TaskTool,
     WebFetchTool,
@@ -492,6 +492,7 @@ async fn daemon(cfg: &config::Config) -> Result<(), Box<dyn std::error::Error>> 
     )
     .with_proxy(cfg.proxy.clone())));
     tools.register(Arc::new(RememberTool::default().with_identity(Arc::clone(&cfg.identity))));
+    tools.register(Arc::new(MemoryListTool::default().with_identity(Arc::clone(&cfg.identity))));
     tools.register(Arc::new(SendFileTool));
     tools.register(KeepTool::new(&cfg.library_dir));
     tools.register(FilesTool::new(&cfg.library_dir));

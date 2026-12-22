@@ -61,8 +61,8 @@ pub use proxy::{Mode as ProxyMode, ProxyConfig};
 pub use sandbox::{BwrapEnv, Mount, SandboxProfile, validate_mount};
 pub use skills::{PublishSkillTool, RollbackSkillTool, RunSkillTool, SkillCatalog};
 pub use tools::{
-    CapabilityTool, DelegateTool, ElevatedTool, ExecTool, HostTool, ReadTool, RememberTool, SysTool,
-    WriteTool,
+    CapabilityTool, DelegateTool, ElevatedTool, ExecTool, HostTool, MemoryListTool, ReadTool,
+    RememberTool, SysTool, WriteTool,
 };
 
 /// 未接入沙盒时的占位：任何执行都明确失败，绝不静默放行。

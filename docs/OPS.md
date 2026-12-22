@@ -517,6 +517,8 @@ timeout_s = 30
 [memory]
 # 长期记忆（facts）最多注入多少条；默认 1000。超限时只保留最近的，
 # 更聪明的筛选（2-gram + IDF）见 MEMORY-RANK.md，尚未实现。
+# 记忆整理由主人发 /curate 触发：模型先看 memory_list，再用
+# remember(..., replaces=[旧编号]) 原子合并替换；`/facts` 会标出家庭/个人。
 inject_limit = 1000
 
 [library]

@@ -1,7 +1,8 @@
 # 长期记忆的筛选（设计，未实现）
 
-> 现状：facts **全量注入**（`[memory] inject_limit`，默认 1000）。
+> 现状：facts **全量注入**（`[memory] inject_limit`，默认 1000），注入时标 `[家庭]`/`[个人]`。
 > 本文只描述"超过上限时怎么挑"，**代码还没写**。
+> 记忆数量增长/重复的整理（合并、scope 提升）已另行实现：`/curate` + `remember(replaces=…)`（见 `DECISIONS.md` D53）。
 
 ---
 

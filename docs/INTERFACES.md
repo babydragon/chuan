@@ -545,7 +545,8 @@ enum GateOutcome {
 | `exec` | `External` | 任意命令，**默认不重跑**；技能可在 manifest 声明更弱的等级 |
 | `remind` | `External` | 建/改/取消定时任务；`update`/`del` 不在幂等集合里，崩溃后不重放 |
 | `reminders` | `Pure` | 只读列出/查看定时任务（含技能参数） |
-| `remember` | `Idempotent { key: hash(subject, predicate) }` | upsert 语义 |
+| `remember` | `Idempotent { key: "remember" }` | upsert 语义；带 `replaces` 时同事务删除旧条目（只允许同范围合并或提升为家庭） |
+| `memory_list` | `Pure` | 只读列出家庭 + 当前用户自己的记忆（带完整编号与范围） |
 | `run_skill` | `External` | 脚本可能有副作用，失败不自动重发 |
 | `publish_skill` / `rollback_skill` | `External` | 改技能目录属于"改自身"，重放无意义 |
 | ~~`print`~~ | — | **不做工具**：打印/查询由技能实现，内核只提供 `[sandbox] mounts` |

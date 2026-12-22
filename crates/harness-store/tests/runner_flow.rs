@@ -5722,3 +5722,299 @@ async fn lost_error_reply_queues_a_notice() {
     assert_eq!(notices.len(), 1, "失败说明没发出去时必须留底");
     assert_eq!(notices[0].text, harness_kernel::copy::RUN_DROPPED);
 }
+
+/// `/facts` 必须标出每条记忆是家庭还是个人，并且不显示别人的个人记忆。
+#[tokio::test]
+async fn slash_facts_shows_scope_labels_and_hides_other_users() {
+    use harness_kernel::{Doc, DocId};
+    let store = Arc::new(EphemeralStore::new());
+    {
+        let mut tx = store.begin_write().await.unwrap();
+        for (i, (id, scope, val)) in [
+            ("fact-fam", "family", "家庭内容"),
+            ("fact-mine", "user:42", "个人内容"),
+            ("fact-other", "user:99", "别人的内容"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tx.upsert_doc(
+                ConversationId::from("__docs__"),
+                RunId::from("__docs__"),
+                Doc {
+                    id: DocId(id.into()),
+                    kind: "fact".into(),
+                    scope: scope.into(),
+                    payload: serde_json::json!({
+                        "subject": "测试", "predicate": id, "value": val
+                    }),
+                    version: 1,
+                    valid_from: i as i64,
+                    valid_to: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+    let driver = FakeDriver::new(Vec::new());
+    let channel = Arc::new(FakeChannel::default());
+    let actor = Arc::new(ConversationActor::new(
+        Arc::clone(&store),
+        Arc::new(driver),
+        Arc::new(harness_kernel::ToolRegistry::new()),
+        Arc::new(NoopEnv),
+        Arc::clone(&channel) as Arc<dyn harness_kernel::Channel>,
+        actors_cfg(),
+        None,
+    ));
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    tx.send(Inbound {
+        channel: harness_kernel::ChannelId("fake".into()),
+        conversation: "1000".into(),
+        actor: "42".into(),
+        kind: InboundKind::Command,
+        text: Some("/facts".into()),
+        dedupe_key: "u-facts-scope".into(),
+        callback_id: None,
+        msg: None,
+        received_at: 0,
+        attachments: Vec::new(),
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    Arc::clone(&actor).run(rx, CancellationToken::new()).await.unwrap();
+
+    let sent = channel.delivered.lock().unwrap().join("\n");
+    assert!(sent.contains("[家庭]"), "{sent}");
+    assert!(sent.contains("[个人]"), "{sent}");
+    assert!(sent.contains("家庭内容"), "{sent}");
+    assert!(sent.contains("个人内容"), "{sent}");
+    assert!(!sent.contains("别人的内容"), "不应显示其他用户的个人记忆: {sent}");
+}
+
+/// `/curate` 仅主人可触发；主人触发后起一轮整理 run，并把整理指令交给模型。
+#[tokio::test]
+async fn curate_command_is_owner_only_and_starts_run() {
+    use harness_kernel::{Binding, Directory, User};
+    let store = Arc::new(EphemeralStore::new());
+    let driver = Arc::new(FakeDriver::new(vec![Step::Done {
+        text: "整理完成".into(),
+        finish: FinishReason::Stop,
+    }]));
+    let channel = Arc::new(FakeChannel::default());
+    let mut cfg = actors_cfg();
+    cfg.identity = Arc::new(Directory {
+        owner: Some("owner".into()),
+        users: vec![
+            User {
+                id: "owner".into(),
+                name: None,
+                channels: vec![Binding::parse("fake:42").unwrap()],
+            },
+            User {
+                id: "kid".into(),
+                name: None,
+                channels: vec![Binding::parse("fake:7").unwrap()],
+            },
+        ],
+    });
+    let actor = Arc::new(ConversationActor::new(
+        Arc::clone(&store),
+        Arc::clone(&driver),
+        Arc::new(harness_kernel::ToolRegistry::new()),
+        Arc::new(NoopEnv),
+        Arc::clone(&channel) as Arc<dyn harness_kernel::Channel>,
+        cfg,
+        None,
+    ));
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tx.send(Inbound {
+        channel: harness_kernel::ChannelId("fake".into()),
+        conversation: "2000".into(),
+        actor: "7".into(),
+        kind: InboundKind::Command,
+        text: Some("/curate".into()),
+        dedupe_key: "u-curate-member".into(),
+        callback_id: None,
+        msg: None,
+        received_at: 0,
+        attachments: Vec::new(),
+    })
+    .await
+    .unwrap();
+    tx.send(Inbound {
+        channel: harness_kernel::ChannelId("fake".into()),
+        conversation: "1000".into(),
+        actor: "42".into(),
+        kind: InboundKind::Command,
+        text: Some("/curate".into()),
+        dedupe_key: "u-curate-owner".into(),
+        callback_id: None,
+        msg: None,
+        received_at: 0,
+        attachments: Vec::new(),
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    Arc::clone(&actor).run(rx, CancellationToken::new()).await.unwrap();
+
+    // 整理 run 在 spawn 里跑，等它把模型调用记下来
+    let mut seen = Vec::new();
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        seen = driver.seen.lock().unwrap().clone();
+        if !seen.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), 1, "只有主人的 /curate 能起 run");
+    let text = format!("{:?}", seen[0]);
+    assert!(text.contains("memory_list"), "整理指令应让模型先看记忆: {text}");
+    assert!(text.contains("replaces"), "整理指令应说明合并替换方式: {text}");
+    let sent = channel.delivered.lock().unwrap().join("\n");
+    assert!(
+        sent.contains(harness_kernel::copy::CURATE_OWNER_ONLY),
+        "非主人应收到无权限说明: {sent}"
+    );
+    assert!(sent.contains("整理完成"), "主人触发后应有终稿: {sent}");
+}
+
+/// 端到端：`/curate` 触发的 run 通过真实 StoreDocs 读取/合并记忆，
+/// 旧条目被原子替换、个人记忆可提升为家庭，注入里带 scope 标签。
+#[tokio::test]
+async fn curate_flow_merges_facts_with_real_store_and_promotes_scope() {
+    use harness_capabilities::{MemoryListTool, RememberTool};
+    use harness_kernel::{Doc, DocId, DocQuery};
+    let store = Arc::new(EphemeralStore::new());
+    {
+        let mut tx = store.begin_write().await.unwrap();
+        for (i, (id, scope, subject, predicate, value)) in [
+            ("fact-fam-old", "family", "地暖", "旧策略", "旧的温度下限"),
+            ("fact-per-old", "user:42", "地暖", "补充规则", "个人记得的例外"),
+            ("fact-other", "user:99", "别人的", "私事", "绝不出现"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tx.upsert_doc(
+                ConversationId::from("__docs__"),
+                RunId::from("__docs__"),
+                Doc {
+                    id: DocId(id.into()),
+                    kind: "fact".into(),
+                    scope: scope.into(),
+                    payload: serde_json::json!({
+                        "subject": subject, "predicate": predicate, "value": value
+                    }),
+                    version: 1,
+                    valid_from: i as i64,
+                    valid_to: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+
+    let driver = Arc::new(FakeDriver::new(vec![
+        Step::Tools {
+            text: String::new(),
+            calls: vec![ToolCallRequest {
+                call: CallId::from("call-list"),
+                name: "memory_list".into(),
+                args: serde_json::json!({}),
+            }],
+        },
+        Step::Tools {
+            text: String::new(),
+            calls: vec![ToolCallRequest {
+                call: CallId::from("call-merge"),
+                name: "remember".into(),
+                args: serde_json::json!({
+                    "subject": "地暖",
+                    "predicate": "控温策略",
+                    "value": "合并后的完整结论：温度下限 + 个人例外",
+                    "scope": "family",
+                    "replaces": ["fact-fam-old", "fact-per-old"]
+                }),
+            }],
+        },
+        Step::Done {
+            text: "整理完成：合并了 2 条为 1 条".into(),
+            finish: FinishReason::Stop,
+        },
+    ]));
+    let mut registry = harness_kernel::ToolRegistry::new();
+    registry.register(Arc::new(RememberTool::default()));
+    registry.register(Arc::new(MemoryListTool::default()));
+    let channel = Arc::new(FakeChannel::default());
+    let actor = Arc::new(ConversationActor::new(
+        Arc::clone(&store),
+        Arc::clone(&driver),
+        Arc::new(registry),
+        Arc::new(NoopEnv),
+        Arc::clone(&channel) as Arc<dyn harness_kernel::Channel>,
+        actors_cfg(),
+        None,
+    ));
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    tx.send(Inbound {
+        channel: harness_kernel::ChannelId("fake".into()),
+        conversation: "1000".into(),
+        actor: "42".into(),
+        kind: InboundKind::Command,
+        text: Some("/curate".into()),
+        dedupe_key: "u-curate-flow".into(),
+        callback_id: None,
+        msg: None,
+        received_at: 0,
+        attachments: Vec::new(),
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    Arc::clone(&actor).run(rx, CancellationToken::new()).await.unwrap();
+
+    let mut finished = false;
+    for _ in 0..150 {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let sent = channel.delivered.lock().unwrap().join("\n");
+        if sent.contains("整理完成") {
+            finished = true;
+            break;
+        }
+    }
+    assert!(finished, "整理 run 应完成并送达终稿");
+
+    let docs = {
+        let mut rd = store.begin_read().await.unwrap();
+        rd.list_docs(DocQuery {
+            scopes: vec![],
+            kinds: vec!["fact".into()],
+            limit: 100,
+        })
+        .await
+        .unwrap()
+    };
+    assert!(!docs.iter().any(|d| d.id.0 == "fact-fam-old"), "旧家庭记忆应被删除");
+    assert!(!docs.iter().any(|d| d.id.0 == "fact-per-old"), "旧个人记忆应被删除");
+    assert!(docs.iter().any(|d| d.id.0 == "fact-other"), "别人的记忆不应被动到");
+    let merged = docs
+        .iter()
+        .find(|d| d.payload["subject"] == "地暖" && d.payload["predicate"] == "控温策略")
+        .expect("应写入合并后的新结论");
+    assert_eq!(merged.scope, "family", "个人记忆应可提升为家庭记忆");
+    assert_eq!(merged.payload["merged_from"].as_array().unwrap().len(), 2);
+    assert_eq!(merged.payload["scope_promoted"], true);
+
+    let systems = driver.systems.lock().unwrap().clone();
+    let system = systems.last().and_then(|s| s.clone()).unwrap_or_default();
+    assert!(system.contains("[家庭]"), "注入应标出家庭记忆: {system}");
+    assert!(system.contains("[个人]"), "注入应标出个人记忆: {system}");
+    assert!(!system.contains("绝不出现"), "注入不应带出别人的个人记忆");
+}

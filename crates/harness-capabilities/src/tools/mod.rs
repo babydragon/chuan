@@ -18,5 +18,5 @@ pub use fs::{ReadTool, WriteTool};
 pub use capability::CapabilityTool;
 pub use host::HostTool;
 pub use lan_command::LanCommandTool;
-pub use memory::RememberTool;
+pub use memory::{MemoryListTool, RememberTool};
 pub use sys::SysTool;

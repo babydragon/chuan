@@ -97,6 +97,9 @@ fn compact_tokens(n: u64) -> String {
     }
 }
 
+/// 整理记忆只接受更高权限的账号发起（记忆合并会删旧条目）。
+pub const CURATE_OWNER_ONLY: &str = "整理记忆需要由有权限的账号发起。";
+
 /// 审批：只有更高权限的账号能批（D30 §2）。
 pub const NOT_APPROVER: &str = "这个需要更高权限的账号来确认。";
 
@@ -168,6 +171,7 @@ mod tests {
         vec![
             blocked(""),
             blocked("没有这个命令条目：x"),
+            CURATE_OWNER_ONLY.to_owned(),
             NOT_APPROVER.to_owned(),
             APPROVAL_ASK.to_owned(),
             APPROVED.to_owned(),

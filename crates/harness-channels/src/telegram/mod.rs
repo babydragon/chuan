@@ -400,6 +400,7 @@ impl<A: Api + 'static> Channel for TelegramChannel<A> {
             ("agents".into(), "查看/取消运行中的子 agent".into()),
             ("tasks".into(), "查看/取消后台任务".into()),
             ("facts".into(), "查看长期记忆".into()),
+            ("curate".into(), "整理长期记忆：合并重复、把适合共享的放进家庭记忆".into()),
             ("reminders".into(), "查看/取消定时任务".into()),
             ("forget".into(), "删除一条记忆：/forget <id>".into()),
             ("approve".into(), "批准一次审批：/approve <id>".into()),
@@ -447,7 +448,7 @@ mod command_tests {
         for expected in
             [
                 "new", "cancel", "status", "usage", "prompt", "agents", "tasks", "facts",
-                "reminders", "forget", "approve", "deny", "help",
+                "curate", "reminders", "forget", "approve", "deny", "help",
             ]
         {
             assert!(names.contains(&expected.to_string()), "缺少 /{expected}: {names:?}");

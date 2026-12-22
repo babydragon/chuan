@@ -1765,3 +1765,35 @@ provider manifest、手工写 `services.d` 片段、授权后再 `systemctl rest
 **代价**：定稿在最坏情况下会多发几条（表格/转义把它撑过预留余量时），日志里有 warn。
 
 **反悔成本**：低。两个函数都是纯函数，跟通道实现解耦；`max_text` 语义变严只会让分片更保守。
+
+---
+
+## D53 · 长期记忆整理：`/curate` + `remember(replaces)`（scope 可升不可降）
+
+**背景**：`remember` 的 doc id 是 `hash(scope | subject | predicate)`，只要标题/属性换个说法
+就会新开一条；agent 侧又只有写入、没有带编号的读取与合并删除能力，导致历史重复和碎片单调累积
+（真实数据：同一主题出现多条近似重复、旧策略与现行策略并存，全量注入越来越长）。
+`/facts` 也不显示 `scope`，主人无法看出哪些是 `family`、哪些是 `user:<id>`。
+
+**决定**：
+1. **只读查看**：新增 `memory_list` 工具，列出当前用户可见的 `family` + `user:<当前用户>`
+   记忆（完整编号、scope、subject/predicate/value），底层通过 `DocReader::list_scoped`
+   按 scope 白名单查询——不能拿无 scope 的 `list` 再过滤（limit 会被别人的条目吃掉）。
+2. **原子合并**：`remember` 增加可选 `replaces: [id…]`；同一事务内先写合并后的新结论、
+   再删除旧 fact（`DocOp::Delete`），payload 记 `merged_from` 与 `scope_promoted`。
+   校验：目标 id 必须存在、`kind == "fact"`、属于当前用户可见范围；不允许替换其他用户的
+   `user:<id>`；不允许把 `family` 降为 `user`；允许把当前用户的个人记忆提升为 `family`
+   （信息完整后更适合全家共享）。
+3. **显式触发**：`/curate` 仅主人可用，起一轮普通 run 并注入固定 SOP：先 `memory_list`，
+   按主题合并重复/碎片，用 `remember(replaces=…)` 落库，最后汇报条数变化与提升情况。
+   首版不做定时自动合并，避免无人确认时删掉记忆。
+4. **可见性**：`/facts` 与 system 记忆注入都加 `[家庭]` / `[个人]` 标签；默认 `scope=family`
+   保持不变，因此历史记忆基本都是 `family`，无需迁移。
+
+**理由**：语义相似判断交给模型，原子性、scope 边界与审计留在内核；不引向量、不新增存储；
+旧条目内容仍在 journal 的历史 upsert 事件里可追溯。
+
+**代价与边界**：整理质量依赖模型总结，可能合并过度；靠 SOP 要求保留数字/日期/例外并允许
+拿不准就不动，仍由主人用 `/facts` 复核、`/forget` 兜底。`memory_list` 的返回有数量上限。
+
+**反悔成本**：低。`replaces` 为可选参数，`/curate` 为独立指令；去掉后恢复只增不改的旧行为。

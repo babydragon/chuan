@@ -117,6 +117,21 @@ impl Outbox for NullOutbox {
 #[async_trait]
 pub trait DocReader: Send + Sync {
     async fn list(&self, kind: &str, limit: usize) -> Result<Vec<crate::record::Doc>, String>;
+    /// 按 scope 白名单列出文档。记忆类工具必须走它，不能拿无 scope 的 `list`
+    /// 自己过滤——否则 limit 会先被别人的文档吃掉，也可能漏进不该看的 scope。
+    async fn list_scoped(
+        &self,
+        kind: &str,
+        scopes: &[String],
+        limit: usize,
+    ) -> Result<Vec<crate::record::Doc>, String> {
+        let all = self.list(kind, limit).await?;
+        Ok(all
+            .into_iter()
+            .filter(|d| scopes.iter().any(|s| s == &d.scope))
+            .take(limit)
+            .collect())
+    }
     async fn get(&self, id: &str) -> Result<Option<crate::record::Doc>, String>;
     async fn delete(&self, id: &str) -> Result<bool, String>;
 }

@@ -56,10 +56,32 @@ fn is_known_command(name: &str) -> bool {
             | "facts"
             | "reminders"
             | "forget"
+            | "curate"
             | "approve"
             | "deny"
     )
 }
+
+/// `/curate` 触发的整理指令（SOP 文本）。不在 Rust 里做语义相似判断——
+/// 由模型读 `memory_list` 后决定哪些条目同主题、如何合并。
+const CURATE_PROMPT: &str = "\
+整理长期记忆（回顾、去重、合并，必要时提升为家庭记忆）。
+
+步骤：
+1. 先调用 `memory_list` 查看全部可整理的记忆（含完整编号与范围：家庭 / 个人）。
+2. 找出同一主体、同一主题或新旧覆盖关系的重复/碎片条目，逐组整理。
+3. 每组用一次 `remember(subject, predicate, value, scope, replaces=[旧编号…])` 写入合并后的结论，
+   并原子替换旧条目。
+4. 完成后只做简短汇报：整理前多少条、整理后多少条、合并了哪些组、有没有把个人记忆提升为家庭。
+
+要求：
+- 只合并语义相同或同一主题的内容；不同主题不要硬并。
+- 保留具体数字、日期、实体编号、路径、阈值、限制条件、例外与恢复条件；不要编造原文没有的信息。
+- 新旧结论冲突时以最新的为准，写清从什么时候起生效、取代了什么；不要把已经过期的规则继续写成当前规则。
+- 家庭共享的内容写 `scope=family`；只跟当前用户有关的写 `scope=user`。
+  原来在个人范围、但内容对全家都有用的，可以提升为 `family`；不要把家庭记忆降为个人。
+- 拿不准、边界不清或没有明确合并收益的条目不要动。
+- 除 `memory_list` / `remember` 外不要调用其他工具，不要改动无关内容。";
 
 /// `/ws/demo 里那个脚本…` 不是指令，是路径。
 ///
@@ -890,6 +912,7 @@ impl<S: Store, D: TurnDriver> ConversationActor<S, D> {
                      /cancel — 停掉前台任务与本会话的后台任务\n\
                      /status — 查看状态\n\
                      /facts — 查看长期记忆\n\
+                     /curate — 整理长期记忆（合并重复、把适合共享的放进家庭记忆）\n\
                      /reminders — 查看/取消定时任务\n\
                      /usage — 今日 / 最近 3 天 / 最近 7 天 / 本月用量\n\
                      /prompt — 查看实际生效的 system 指令\n\
@@ -1030,11 +1053,16 @@ impl<S: Store, D: TurnDriver> ConversationActor<S, D> {
                 if docs.is_empty() {
                     return self.reply(&inb.channel.0, &inb.conversation, "还没有记住任何事实。").await;
                 }
-                let mut out = format!("长期记忆（共 {} 条）：\n", docs.len());
+                let mut out = format!(
+                    "长期记忆（共 {} 条；[家庭] 全家可见，[个人] 仅自己可见）：\n",
+                    docs.len()
+                );
                 for d in &docs {
+                    let tag = if d.scope == "family" { "家庭" } else { "个人" };
                     out.push_str(&format!(
-                        "- [{}] {} · {} = {}\n",
+                        "- [{}] [{}] {} · {} = {}\n",
                         d.id.0,
+                        tag,
                         d.payload["subject"].as_str().unwrap_or("?"),
                         d.payload["predicate"].as_str().unwrap_or("?"),
                         d.payload["value"].as_str().unwrap_or("?"),
@@ -1066,6 +1094,26 @@ impl<S: Store, D: TurnDriver> ConversationActor<S, D> {
                     let _ = self.store.delete_doc(&d.id).await;
                 }
                 self.reply(&inb.channel.0, &inb.conversation, &format!("已删除 {} 条事实。", hits.len())).await
+            }
+            "curate" => {
+                let user_id = self.cfg.identity.resolve(&inb.channel.0, &inb.actor);
+                if self.cfg.identity.role(&user_id) != ActorRole::Owner {
+                    return self
+                        .reply(&inb.channel.0, &inb.conversation, crate::copy::CURATE_OWNER_ONLY)
+                        .await;
+                }
+                let mut inb = inb;
+                inb.kind = InboundKind::Text;
+                inb.callback_id = None;
+                inb.text = Some(CURATE_PROMPT.to_owned());
+                inb.dedupe_key = format!("curate-{}", now_ms());
+                let me = Arc::clone(self);
+                tokio::spawn(async move {
+                    if let Err(e) = me.handle_run(inb).await {
+                        tracing::warn!(error = %e, "curate run failed");
+                    }
+                });
+                Ok(())
             }
             "reminders" => {
                 let rest = text.trim().trim_start_matches("/reminders").trim();
@@ -1778,14 +1826,15 @@ impl<S: Store, D: TurnDriver> ConversationActor<S, D> {
                     // 旧结论与最新输入或本次实测冲突时必须让位，否则模型会拿旧结论
                     // 顶掉用户此刻的提问（真实事故：alist 下载那条错误记忆被反复引用）。
                     system.push_str(
-                        "\n\n已知事实（长期记忆，过去的结论；可直接使用、不必再问用户，\
-                         但与最新输入或本次实测冲突时以最新的为准）：\n",
+                        "\n\n已知事实（长期记忆，过去的结论；[家庭] 全家共享，[个人] 仅当前用户；\
+                         可直接使用、不必再问用户，但与最新输入或本次实测冲突时以最新的为准）：\n",
                     );
                     for d in &docs {
                         let subj = d.payload["subject"].as_str().unwrap_or("?");
                         let pred = d.payload["predicate"].as_str().unwrap_or("?");
                         let val = d.payload["value"].as_str().unwrap_or("?");
-                        system.push_str(&format!("- {subj} · {pred} = {val}\n"));
+                        let tag = if d.scope == "family" { "家庭" } else { "个人" };
+                        system.push_str(&format!("- [{tag}] {subj} · {pred} = {val}\n"));
                     }
                     if docs.len() >= self.cfg.memory_inject_limit.max(1) {
                         system.push_str("（还有更多，用 `/facts` 查看或 `/forget` 清理）\n");
@@ -2694,6 +2743,22 @@ impl crate::tool::DocReader for StoreDocs<'_> {
         let mut rd = self.store.begin_read().await.map_err(|e| e.to_string())?;
         rd.list_docs(crate::record::DocQuery {
             scopes: Vec::new(),
+            kinds: vec![kind.to_owned()],
+            limit,
+        })
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    async fn list_scoped(
+        &self,
+        kind: &str,
+        scopes: &[String],
+        limit: usize,
+    ) -> Result<Vec<crate::record::Doc>, String> {
+        let mut rd = self.store.begin_read().await.map_err(|e| e.to_string())?;
+        rd.list_docs(crate::record::DocQuery {
+            scopes: scopes.to_vec(),
             kinds: vec![kind.to_owned()],
             limit,
         })
