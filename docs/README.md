@@ -154,6 +154,9 @@
 > agent 只提交相对 `/ws` 的本地路径、远端绝对路径与 SHA-256；`put` 必填校验码并在上传后远端复核，
 > `get` 可选校验码并自动比对远端/本地内容，失败/超时清理临时文件后原子落盘；审批卡只带元数据、
 > 一次传输一张卡，审计写入 `ssh-access.jsonl`。
+> **0.6.0-rc.3**：修 `ssh` 通道在远端按 `Eof → ExitStatus → Close` 顺序回包时拿不到退出码的问题——
+> 旧循环遇 `Eof` 提前退出导致所有调用显示 `exit=unknown`、`put` 误判失败并删除临时文件；现在等到
+> `ExitStatus`（或 `Close`）才结束，`exec`/`put`/`get` 共用修复，回环测试按真实 OpenSSH 顺序回归。
 > **扩展机制（设计，未实现）**：通道适配器走旁路进程 + UDS（D44），OAuth 走独立 helper +
 > 中继回调 + `token_file`（D45）；内核不加插件 ABI。**协议 v1 + Echo TUI 已实现**（`adapters/echo/`）；
 > **OAuth 手动粘贴版已跑通**（DCR/PKCE/refresh/token_file，`adapters/oauth-mcp/`），

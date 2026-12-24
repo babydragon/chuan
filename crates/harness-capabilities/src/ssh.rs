@@ -885,7 +885,14 @@ impl SshTool {
                 Ok(Some(ChannelMsg::ExitStatus { exit_status })) => {
                     exit_code = Some(exit_status);
                 }
-                Ok(Some(ChannelMsg::Eof | ChannelMsg::Close)) | Ok(None) => break,
+                // 远端常见的顺序是 Eof → ExitStatus → Close：EOF 不代表结束。
+                // 只有拿到 exit-status 后的 EOF，或真正的 Close，才结束循环。
+                Ok(Some(ChannelMsg::Eof)) => {
+                    if exit_code.is_some() {
+                        break;
+                    }
+                }
+                Ok(Some(ChannelMsg::Close)) | Ok(None) => break,
                 Ok(Some(_)) => {}
                 Err(WaitFail::Timeout) => {
                     let _ = tokio::time::timeout(Duration::from_secs(1), channel.close()).await;
@@ -1093,7 +1100,14 @@ impl SshTool {
                 Ok(Some(ChannelMsg::ExitStatus { exit_status })) => {
                     exit_code = Some(exit_status);
                 }
-                Ok(Some(ChannelMsg::Eof | ChannelMsg::Close)) | Ok(None) => break,
+                // 远端常见的顺序是 Eof → ExitStatus → Close：EOF 不代表结束。
+                // 只有拿到 exit-status 后的 EOF，或真正的 Close，才结束循环。
+                Ok(Some(ChannelMsg::Eof)) => {
+                    if exit_code.is_some() {
+                        break;
+                    }
+                }
+                Ok(Some(ChannelMsg::Close)) | Ok(None) => break,
                 Ok(Some(_)) => {}
                 Err(WaitFail::Timeout) => {
                     let _ = tokio::time::timeout(Duration::from_secs(1), channel.close()).await;
@@ -1209,7 +1223,14 @@ impl SshTool {
                 Ok(Some(ChannelMsg::ExitStatus { exit_status })) => {
                     exit_code = Some(exit_status);
                 }
-                Ok(Some(ChannelMsg::Eof | ChannelMsg::Close)) | Ok(None) => break,
+                // 远端常见的顺序是 Eof → ExitStatus → Close：EOF 不代表结束。
+                // 只有拿到 exit-status 后的 EOF，或真正的 Close，才结束循环。
+                Ok(Some(ChannelMsg::Eof)) => {
+                    if exit_code.is_some() {
+                        break;
+                    }
+                }
+                Ok(Some(ChannelMsg::Close)) | Ok(None) => break,
                 Ok(Some(_)) => {}
                 Err(WaitFail::Timeout) => {
                     let _ = tokio::time::timeout(Duration::from_secs(1), channel.close()).await;

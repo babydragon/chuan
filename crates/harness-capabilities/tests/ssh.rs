@@ -95,6 +95,7 @@ impl russh::server::Handler for TestSession {
     ) -> Result<(), Self::Error> {
         let cmd = String::from_utf8_lossy(data).into_owned();
         let _ = session.channel_success(channel);
+        let exit_code: u32;
         if cmd.contains("umask 077; cat > \"$1\"") {
             let args = command_args(&cmd);
             let path = args.first().cloned().unwrap_or_default();
@@ -108,12 +109,12 @@ impl russh::server::Handler for TestSession {
                 Ok(bytes) => {
                     let line = format!("{}  {path}\n", sha256_hex(&bytes));
                     let _ = session.data(channel, line.into_bytes());
-                    let _ = session.exit_status_request(channel, 0);
+                    exit_code = 0;
                 }
                 Err(e) => {
                     let msg = format!("sha256sum: {e}\n");
                     let _ = session.extended_data(channel, 1, msg.into_bytes());
-                    let _ = session.exit_status_request(channel, 1);
+                    exit_code = 1;
                 }
             }
         } else if cmd.contains("cat \"$1\"") && !cmd.contains("cat >") {
@@ -122,12 +123,12 @@ impl russh::server::Handler for TestSession {
             match std::fs::read(&path) {
                 Ok(bytes) => {
                     let _ = session.data(channel, bytes);
-                    let _ = session.exit_status_request(channel, 0);
+                    exit_code = 0;
                 }
                 Err(e) => {
                     let msg = format!("cat: {e}\n");
                     let _ = session.extended_data(channel, 1, msg.into_bytes());
-                    let _ = session.exit_status_request(channel, 1);
+                    exit_code = 1;
                 }
             }
         } else if cmd.contains("mv -f \"$1\" \"$2\"") {
@@ -136,32 +137,34 @@ impl russh::server::Handler for TestSession {
             let to = args.get(1).cloned().unwrap_or_default();
             match std::fs::rename(&from, &to) {
                 Ok(()) => {
-                    let _ = session.exit_status_request(channel, 0);
+                    exit_code = 0;
                 }
                 Err(e) => {
                     let msg = format!("mv: {e}\n");
                     let _ = session.extended_data(channel, 1, msg.into_bytes());
-                    let _ = session.exit_status_request(channel, 1);
+                    exit_code = 1;
                 }
             }
         } else if cmd.contains("rm -f \"$1\"") {
             let args = command_args(&cmd);
             let path = args.first().cloned().unwrap_or_default();
             let _ = std::fs::remove_file(&path);
-            let _ = session.exit_status_request(channel, 0);
+            exit_code = 0;
         } else if cmd == "sleep-long" {
             tokio::time::sleep(Duration::from_secs(5)).await;
-            let _ = session.exit_status_request(channel, 0);
+            exit_code = 0;
         } else if cmd == "fail-err" {
             let _ = session.data(channel, b"out-line\n".as_slice());
             let _ = session.extended_data(channel, 1, b"err-line\n".as_slice());
-            let _ = session.exit_status_request(channel, 42);
+            exit_code = 42;
         } else {
             let reply = format!("ran:{cmd}\n");
             let _ = session.data(channel, reply.into_bytes());
-            let _ = session.exit_status_request(channel, 0);
+            exit_code = 0;
         }
+        // 真实 OpenSSH 常见顺序是 EOF → exit-status → Close，测试固定按这个顺序发。
         let _ = session.eof(channel);
+        let _ = session.exit_status_request(channel, exit_code);
         let _ = session.close(channel);
         Ok(())
     }
@@ -184,17 +187,16 @@ impl russh::server::Handler for TestSession {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         if let Some((path, buf)) = self.uploads.remove(&channel) {
-            match std::fs::write(&path, &buf) {
-                Ok(()) => {
-                    let _ = session.exit_status_request(channel, 0);
-                }
+            let code = match std::fs::write(&path, &buf) {
+                Ok(()) => 0,
                 Err(e) => {
                     let msg = format!("write: {e}\n");
                     let _ = session.extended_data(channel, 1, msg.into_bytes());
-                    let _ = session.exit_status_request(channel, 1);
+                    1
                 }
-            }
+            };
             let _ = session.eof(channel);
+            let _ = session.exit_status_request(channel, code);
             let _ = session.close(channel);
         }
         Ok(())
