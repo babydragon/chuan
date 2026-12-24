@@ -150,6 +150,10 @@
 > **0.6.0-rc.1**：长期记忆整理（D53）——新增只读工具 `memory_list`（严格按家庭 + 当前用户个人 scope 查询）、
 > `remember` 支持 `replaces` 在事务内原子删除旧条目并写入合并结论（允许个人提升为家庭，禁止降级与跨用户合并）、
 > `/facts` 与 system 注入标注 `[家庭]`/`[个人]`、主人指令 `/curate` 触发模型回顾整理记忆。
+> **0.6.0-rc.2**：`ssh` 新增 `put` / `get`（D54）——文件传输由框架经现有 `russh` 通道流式完成，
+> agent 只提交相对 `/ws` 的本地路径、远端绝对路径与 SHA-256；`put` 必填校验码并在上传后远端复核，
+> `get` 可选校验码并自动比对远端/本地内容，失败/超时清理临时文件后原子落盘；审批卡只带元数据、
+> 一次传输一张卡，审计写入 `ssh-access.jsonl`。
 > **扩展机制（设计，未实现）**：通道适配器走旁路进程 + UDS（D44），OAuth 走独立 helper +
 > 中继回调 + `token_file`（D45）；内核不加插件 ABI。**协议 v1 + Echo TUI 已实现**（`adapters/echo/`）；
 > **OAuth 手动粘贴版已跑通**（DCR/PKCE/refresh/token_file，`adapters/oauth-mcp/`），

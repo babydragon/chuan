@@ -61,7 +61,7 @@
 | `host` | `Ask` | 否 | `host` | L1：`bwrap` + `[host.path]` 白名单 + 宿主视图 |
 | `host_elevated` | `Deny` | 否 | `elevated` | L2：`chuan hostd`（root）+ `[[host_elevated.grant]]` argv 前缀表 |
 | `host_observe` | `Allow` | 是 | `sys` | L3：进程内读 `/proc`/`/sys`，固定 argv 直连 `systemctl show` / `journalctl` |
-| `remote` | `Ask` | 否 | `ssh` | 远端运维（SSH）：私钥宿主内存解密 + `host_key` 指纹钉死 + `ssh-access.jsonl` |
+| `remote` | `Ask` | 否 | `ssh` | 远端运维（SSH）：私钥宿主内存解密 + `host_key` 指纹钉死 + `put`/`get` 走框架流式传输与 SHA-256 双向校验（本地限 `/ws`）+ `ssh-access.jsonl` |
 
 ### 2.2 执行车道与隔离矩阵
 
@@ -268,7 +268,7 @@
 - [x] **`S8` 守卫单测**：`hostd` 拒绝 `systemctl stop chuan.service` / `disable chuan-hostd`、`..`、`/etc/chuan/secrets` 参数与 >64KB 超大请求；`deploy/chuan.service` `ReadWritePaths` 已通过 `check-install.sh` 校验含 `oauth/providers.d`。
 - [x] **`S9` 守卫单测**：`leak::redact` 完整遮蔽 `RSA` 与 `OPENSSH` 私钥块，不留尾缀。
 - [x] **加密信封单测**（Phase 1）：`SecretStore` 加解密往返一致；篡改密文、Tag 或跨 `AAD`（用 A 服务文件名读 B 服务密文）必失败；`migrate --dry-run` 不修改任何文件；`rekey` 后旧密钥无法解密、新密钥正常解密；HTTP / MCP / `weixin.json` / `oauth-mcp` 均通过密文回环与脱敏单测。
-- [x] **SSH 客户端与 `Domain::Remote` 单测/回环集成测试**（Phase 2）：加密私钥认证执行与 `ssh-access.jsonl` 审计通过；错误 `host_key` 指纹被拒绝（防 MITM）；缺少主密钥读密文失败；`allow_commands` 与 `auto_approve` 拦断 shell 拼接符；`Member` 命中 `Domain::Remote` 直接 `Blocked`；超时按 `timeout_s` 中断。
+- [x] **SSH 客户端与 `Domain::Remote` 单测/回环集成测试**（Phase 2）：加密私钥认证执行与 `ssh-access.jsonl` 审计通过；错误 `host_key` 指纹被拒绝（防 MITM）；缺少主密钥读密文失败；`allow_commands` 与 `auto_approve` 拦断 shell 拼接符；`Member` 命中 `Domain::Remote` 直接 `Blocked`；超时按 `timeout_s` 中断；`put`/`get` 流式传输、本地/远端 SHA-256 双向校验、校验失败不落盘、路径越界拒绝与审计均通过。
 - [x] **分层守卫**：`python3 scripts/check-layering.py` 通过（`harness-kernel` 不引入任何加密/IO crate）。
 
 ### 5.2 目标板实测（⚠️ 未上板验证前不标完成）

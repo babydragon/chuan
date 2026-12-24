@@ -81,7 +81,7 @@ curl -fsSL https://github.com/babydragon/chuan/releases/download/v0.2.0-rc.1/ins
 | 能力 | 说明 |
 |---|---|
 | 对话 | 流式输出，同一条消息里原地更新，不是"处理中…" |
-| 工具 | `exec`（bwrap 沙盒）· `read` `write`（仅工作区）· `remember` `memory_list` · `remind` `reminders` · `web_fetch` · `send_file` · `keep` `files` · `playbook` · `install_deps` · `run_skill` `publish_skill` · `http` `mcp` `service` · `delegate` `role` `task`（编排） |
+| 工具 | `exec`（bwrap 沙盒）· `read` `write`（仅工作区）· `remember` `memory_list` · `remind` `reminders` · `web_fetch` · `send_file` · `keep` `files` · `playbook` · `install_deps` · `run_skill` `publish_skill` · `http` `mcp` `service` · `ssh`（远端执行/上传/下载）· `delegate` `role` `task`（编排） |
 | 过程可见 | 状态行显示 `第 N 轮 · 思考/执行`，工具轨迹带参数与耗时 |
 | 分工 | `delegate` 派子 agent（独立上下文、只回传结论、不能再派）；可按角色（`coder`/`tutor`…）派；
   长活走后台任务，重启只通知不重跑；接手时带上次结论，不必从零开始。配置与日常话术见 [`docs/ROLES.md`](docs/ROLES.md) |
@@ -706,6 +706,60 @@ venv 建的时候带 `--system-site-packages`：**apt 装在系统里的 Python 
 
 代理与 mDNS 无关：`.local` 是局域网多播，永远不该走代理。
 
+### 远端运维（ssh）
+
+通过 `ssh` 工具管理局域网内其它 SBC 或远端 VPS。主机配置放在 `services.d/<name>.toml`
+（`kind = "ssh"`），私钥用 `chuan secrets set <name> --kind ssh` 加密录入，必须固定
+`host_key` 指纹。属于高危域 `Domain::Remote`：**只有主人能用，默认每次都要确认**。
+
+```toml
+kind = "ssh"
+host = "192.0.2.10"
+port = 22
+user = "ops"
+key_file = "/etc/chuan/secrets/ssh/node-a"
+host_key = "SHA256:..."
+timeout_s = 30
+# allow_commands = ["uptime", "systemctl status"]   # 只约束 exec；put/get 仍需逐次审批
+# auto_approve = ["uptime"]                         # 可选：仅精确只读命令免审批
+```
+
+支持四个 action：
+
+| action | 作用 | 必填参数 |
+|---|---|---|
+| `exec` | 在远端执行一条命令 | `host`、`command` |
+| `list` | 列出已配置主机与约束 | — |
+| `put` | 把 `/ws` 里的文件上传到远端 | `host`、`local`、`remote`、`sha256` |
+| `get` | 把远端文件下载到 `/ws` | `host`、`remote`、`local`（`sha256` 可选） |
+
+`put` / `get` 的规则（传输由框架完成，不经过模型上下文）：
+
+- **`local` 是相对当前工作区 `/ws` 的路径**（例如 `scripts/deploy.sh`、`inbox/app.log`），
+  **不能写绝对路径 `/ws/...`，也不能含 `..`**；`put` 的源文件必须在 `/ws` 内且为普通文件，
+  `get` 的目标也会限制在 `/ws` 内（拒绝软链逃逸）。
+- **`remote` 是远端绝对路径**（例如 `/tmp/deploy.sh`），不能是目录，不能含 `..` 或控制字符。
+- **`put` 的 `sha256` 必填**（64 位十六进制，可用 `sha256sum` 算）：框架先在宿主核对本地
+  文件，与提交值不一致直接拒绝；上传到远端同目录临时文件后，再用远端 `sha256sum` 校验，
+  匹配才原子替换目标路径。审批期间本地文件若被改动也会被检测并中止。
+- **`get` 的 `sha256` 可选**：提供时先核对远端文件哈希，再在下载后与本地内容比对；不提供
+  也会比对远端与本地哈希，并在结果里返回实际 `sha256` 和字节数。校验不通过或中途失败会
+  删除临时文件，不污染目标文件。
+- 一次 `put` / `get` 只弹**一张**审批卡，卡片只列主机、路径、大小/校验码和说明，不含文件内容，
+  所以不会把复杂任务拆成很多次 ssh 审批，也不会撞 Telegram 消息长度上限。传输大小上限
+  512MB；`timeout_s` 是整次传输的总时限（默认主机 `timeout_s`，最大 300s）。
+- 远端需要有 `sh`、`cat`、`mv`、`sha256sum`（常见 Linux / BusyBox 系统一般都有）。每次传输
+  无论成功失败都会写 `<state>/ssh-access.jsonl`（动作、路径、字节数、期望/实际 sha256、
+  校验结果与错误）。
+
+```json
+{"action":"put","host":"node-a","local":"scripts/deploy.sh","remote":"/tmp/deploy.sh","sha256":"<64位hex>","_approval":{"why":"上传部署脚本","impact":"写远端 /tmp"}}
+{"action":"get","host":"node-a","remote":"/var/log/app.log","local":"inbox/app.log","sha256":"<可选>"}
+```
+
+> `exec` 仍走原有的命令白名单 `allow_commands` / `auto_approve`；`put`/`get` 不受命令白名单
+> 约束，但始终保持逐次审批，不会自动放行。
+
 ### workspace 清理
 
 `/ws` 是**草稿区**，不是档案库（真正的结论在账本与技能目录里）。所以会定期清理：
@@ -756,7 +810,7 @@ sudo systemctl restart chuan
 | **`[vision]`** | `enabled`（图片走多模态，会上传 provider） |
 | `[policy]` | `sandbox`/`self_modify`/`outbound`/`lan`/`install`/`host_exec`（`allow`/`ask`/`deny`）、`require_approval`（额外加严） |
 | **`[sandbox]`** | `mounts`（把宿主服务只读挂进沙盒，如 `/run/cups`） |
-| **`[services.<name>]`** | `kind`（`http`/`mcp`）、`base`、`token_file`、`token_key`、`header`、`query`、`body`、`sign`、`tools`、`catalog` |
+| **`[services.<name>]`** | `kind`（`http`/`mcp`/`ssh`）、`base`、`token_file`、`token_key`、`header`、`query`、`body`、`sign`、`tools`、`catalog`；`ssh` 还见「远端运维（ssh）」 |
 | `[runtime]` | `dir`、`pip_index`、`npm_registry` |
 | `[skills]` | `dir`、`playbooks_dir`、`distill_prompt_file` |
 | **`[media]`** | `dir`、`keep_days` |

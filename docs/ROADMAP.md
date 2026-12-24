@@ -11,7 +11,7 @@
 > OpenTunnel 一键可用、D46 多通道投递、D47 通道失败补发、D48 配置目录优先、
 > D49 OAuth 接入零运维与只读清单查看）、`v0.5.0`（安全加固 S1–S10、统一主密钥落盘加密 D50、
 > SSH 远端运维 D51、未知工具自纠与 `service` 规程、长消息按 UTF-16 预算并拆条投递 D52）。
-> 预发布到 `v0.6.0-rc.1`（长期记忆整理 D53：`memory_list`、`remember(replaces)`、scope 标注与 `/curate`）。
+> 预发布到 `v0.6.0-rc.2`（SSH `put`/`get` 流式传输与 SHA-256 双向校验 D54；含 rc.1 长期记忆整理 D53：`memory_list`、`remember(replaces)`、scope 标注与 `/curate`）。
 > 未实现项：per-exec cgroup 限额（见 SBC-VERIFY §10，触发式）；金额口径 `[pricing]`（D20 先只记 token）；
 > OAuth2 令牌交换（D18 非目标）；**宿主执行 P4.6：A 段（host/sys/capability）已实现，B 待上板、C 已实现待验**；
 > **通知类流程 P4.7：A 由主人写 SOP（零代码），B/C 触发式暂不做**（见 D23）。

@@ -511,6 +511,24 @@ timeout_s = 30
 # auto_approve = ["uptime"]                         # 可选：仅对主人免审批的精确只读命令
 ```
 
+工具 `ssh` 支持 `exec` / `list` / `put` / `get`。`put`（上传）与 `get`（下载）由框架在宿主
+进程内流式传输，agent 只提交路径和校验码：
+
+```json
+{"action":"put","host":"node-a","local":"scripts/deploy.sh","remote":"/tmp/deploy.sh","sha256":"<64位hex>"}
+{"action":"get","host":"node-a","remote":"/var/log/app.log","local":"inbox/app.log","sha256":"<可选>"}
+```
+
+- `local` 一律是**相对 `/ws` 的路径**（不能绝对路径/`..`/软链逃逸）；`remote` 必须是远端绝对文件路径。
+- `put` 必填 `sha256`：先校验本地文件，再上传到远端临时文件并用远端 `sha256sum` 复核，通过后
+  `mv` 原子替换；`get` 可选 `sha256`：总会比对远端哈希与下载内容，返回实际 `sha256`/字节数。
+  校验失败/超时/取消会清理临时文件，不留下半截目标。
+- 一次传输只弹一张审批卡（只含主机、路径、校验码等元数据）；大小上限 512MB，`timeout_s`
+  为整次传输总时限。远端需要 `sh`、`cat`、`mv`、`sha256sum`。
+- 审计仍写 `<state>/ssh-access.jsonl`，每次 put/get 记录 action、路径、字节数、期望/实际
+  sha256、状态与错误（错误过 `leak::redact`）。
+- `allow_commands` / `auto_approve` 只约束 `exec`；`put`/`get` 保持 `Domain::Remote` 的逐次审批。
+
 `<config>` 默认 `~/.config/chuan`，`<skills>/<library>/<media>` 默认在 `~/.local/share/chuan/` 下。
 
 ```toml

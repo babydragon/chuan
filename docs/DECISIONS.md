@@ -1797,3 +1797,33 @@ provider manifest、手工写 `services.d` 片段、授权后再 `systemctl rest
 拿不准就不动，仍由主人用 `/facts` 复核、`/forget` 兜底。`memory_list` 的返回有数量上限。
 
 **反悔成本**：低。`replaces` 为可选参数，`/curate` 为独立指令；去掉后恢复只增不改的旧行为。
+
+---
+
+## D54 · `ssh` 增加 `put` / `get`：框架流式传输 + SHA-256 双向校验
+
+**背景**：原 `ssh` 只有 `exec` / `list`。agent 传文件只能把内容切块、base64 后逐块塞进
+`exec` 命令写入远端；每块都弹一次审批，既慢又容易触发 Telegram 4096 长度限制与 300s 审批超时，
+且 `approval_hint` 会把整条命令放进卡片导致 `message is too long`。
+
+**决定**：
+1. 仍放在 `ssh` 工具中，新增 `put` / `get` 两个 action，复用 `SshHost`、私钥内存解密、
+   `host_key` 钉死、`Domain::Remote`（`Ask`、`tier=1`、成员不可用）与 `ssh-access.jsonl`。
+2. 传输由框架在宿主机进程内完成（复用现有 `russh` exec 通道）：`put` 用
+   `sh -c 'umask 077; cat > "$1"'` 流式写入远端同目录临时文件，远端 `sha256sum` 校验后
+   原子 `mv`；`get` 先取远端 `sha256sum`，流式 `cat` 到 `/ws` 临时文件并边写边算哈希，
+   比对通过后原子改名。不新增依赖（C2）也不需要 SFTP 子系统。
+3. **参数契约**：`local` 是相对 `/ws` 的路径（拒绝绝对路径/`..`/软链逃逸，复用工作区边界）；
+   `remote` 是远端绝对文件路径（拒绝 `.`/`..`/控制字符，路径经 POSIX 单引号转义）；
+   `put` 必填 `sha256`（本地先校验，审批后执行前再复核，防审批期间换文件），`get` 可选
+   `sha256`（提供则与远端和落地内容双重校验；否则仍做远端/本地比对并返回实际哈希）。
+4. 审批卡只显示主机、方向、本地/远端路径与 SHA-256（字段截断兜底），一次传输一张卡、不含
+   文件内容；`allow_commands` / `auto_approve` 只约束 `exec`，`put`/`get` 不自动免审。
+5. 单次大小上限 512MB，`timeout_s` 为整次操作总时限；任何失败/超时/取消都清理临时文件，
+   目标文件不被部分写入；每次尝试记录 `action`、`local`、`remote`、`bytes`、
+   `expected_sha256`、`actual_sha256`、`status`、`error`（错误过 `leak::redact`）。
+
+**代价**：远端需有 `sh`、`cat`、`mv`、`sha256sum`；传输与校验共用总超时（大文件需显式调高
+`timeout_s`，上限 300s）；不提供断点续传与目录递归传输。
+
+**反悔成本**：低。新增 action 不影响既有 `exec`/`list`，去掉 `put`/`get` 即恢复旧行为。
